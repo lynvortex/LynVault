@@ -5,13 +5,24 @@
 # yanked 的 crate 直接拒绝（lockfile 里出现已被撤回的版本说明依赖树有问题）。
 # 漏洞（vulnerability）类公告在所有版本中默认即为 deny，无需重复配置。
 # 如某条公告经评估不适用（如漏洞仅在未启用的 feature 中），在此列出并注明原因：
+# 双目标声明：Windows 本地与 ubuntu-latest CI 使用同一套依赖图口径，
+# 避免 Linux 专用依赖链（GTK / rfd→ashpd→zbus）在 Windows 本地被过滤掉
+# 而误判公告豁免「未命中」。
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
 [advisories]
 yanked = "deny"
-# 3.2.0 CI 修复：仅保留 Linux CI 实际命中、且上游无安全升级路径的 4 条
-# unmaintained 公告。使用纯字符串形式（map 形式依赖较新 schema，旧版
-# cargo-deny 反序列化会失败）。Windows 本地检查因 Linux 依赖链不参与解析，
-# 会报 advisory-not-detected 警告；CI 在 ubuntu-latest 上命中这些条目。
+# 跨平台豁免时，未在该平台命中的条目不报 advisory-not-detected 警告。
+unused-ignored-advisory = "allow"
+# 3.2.0 CI 修复：以下 5 条均为无安全升级路径的 unmaintained 公告，
+# 经 [graph].targets 双目标全量复现确认（等价于 unmaintained = "all"）。
+# 使用纯字符串形式（map 形式依赖较新 schema，旧版 cargo-deny 反序列化会失败）。
 ignore = [
+  # RUSTSEC-2024-0370（proc-macro-error 失维护）：无可用升级，仅经
+  # glib-macros → gtk 0.18（wry/tao 的 Linux/GTK 构建链）与 gtk3-macros 传入；
+  # Windows 发布产物不包含这条链路。待 gtk-rs 上游换用替代宏库后移除。
+  "RUSTSEC-2024-0370",
   # RUSTSEC-2026-0192（ttf-parser 上游弃维护）：egui/epaint 字体解析链路
   #（ab_glyph → owned_ttf_parser → ttf-parser）尚无替代版本；仅解析内置字体
   # 与系统字体文件，不解析用户/保险柜数据。待 egui 升级改用 skrifa 后移除。
