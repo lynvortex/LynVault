@@ -73,8 +73,9 @@ jobs:
       - name: Build binary and packages
         run: |
           cargo build --release --locked -p LynVault
-          LYNVAULT_BIN=target/release/LynVault ./build-deb.sh
-          LYNVAULT_BIN=target/release/LynVault ./build-rpm.sh
+          # 用 bash 显式调用：仓库内脚本 git 模式为 100644，不依赖可执行位
+          LYNVAULT_BIN=target/release/LynVault bash ./build-deb.sh
+          LYNVAULT_BIN=target/release/LynVault bash ./build-rpm.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: linux

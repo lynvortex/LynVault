@@ -31,6 +31,7 @@ use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
 use tao::window::{Window, WindowBuilder};
+#[cfg(windows)]
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use wry::{WebContext, WebView, WebViewBuilder};
 
@@ -423,6 +424,8 @@ fn create_main_window(
     data_dir: Option<&std::path::Path>,
     state: Arc<commands::AppState>,
 ) -> Result<(Window, WebView), String> {
+    // mut 仅在 Windows 分支调整无边框阴影时使用
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut builder = WindowBuilder::new()
         .with_title(format!("LynVault {}", APP_VERSION))
         .with_inner_size(LogicalSize::new(width, height))
