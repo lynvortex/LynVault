@@ -7,10 +7,23 @@
 # 如某条公告经评估不适用（如漏洞仅在未启用的 feature 中），在此列出并注明原因：
 [advisories]
 yanked = "deny"
-# 3.2.0 CI 修复：3.1.1 遗留的 6 条 ignore（RUSTSEC-2024-0429 / 0370、
-# 2026-0192、2026-0370/0371/0372）经依赖升级与移除 Tauri 依赖树后均已不再
-# 命中，按 cargo-deny 的 advisory-not-detected 警告全部清理；当前零 ignore。
-ignore = []
+# 3.2.0 CI 修复：仅保留 Linux CI 实际命中、且上游无安全升级路径的 4 条
+# unmaintained 公告。使用纯字符串形式（map 形式依赖较新 schema，旧版
+# cargo-deny 反序列化会失败）。Windows 本地检查因 Linux 依赖链不参与解析，
+# 会报 advisory-not-detected 警告；CI 在 ubuntu-latest 上命中这些条目。
+ignore = [
+  # RUSTSEC-2026-0192（ttf-parser 上游弃维护）：egui/epaint 字体解析链路
+  #（ab_glyph → owned_ttf_parser → ttf-parser）尚无替代版本；仅解析内置字体
+  # 与系统字体文件，不解析用户/保险柜数据。待 egui 升级改用 skrifa 后移除。
+  "RUSTSEC-2026-0192",
+  # RUSTSEC-2026-0370 / 0371 / 0372（zvariant / zbus_names / zvariant_derive
+  # 并入 zbus 6，不再作为独立 crate 维护）：经 rfd（Linux 文件对话框，ashpd）
+  # 的 zbus 5 依赖链传入，属 Linux D-Bus 客户端；Windows 发布产物不包含这条
+  # 链路。上游 ashpd 迁移 zbus 6 后移除。
+  "RUSTSEC-2026-0370",
+  "RUSTSEC-2026-0371",
+  "RUSTSEC-2026-0372",
+]
 
 # ── 许可证合规 ────────────────────────────────────────────────────────
 # 本项目为 MIT。依赖树中允许出现的宽松许可证白名单：
