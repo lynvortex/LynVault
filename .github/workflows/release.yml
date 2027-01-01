@@ -95,7 +95,8 @@ jobs:
       - name: Download build artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh run download "$GITHUB_RUN_ID" --dir dist
+        # 显式传 --repo：publish job 无 checkout，gh 无法从 .git 推断仓库
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir dist
       - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -106,10 +107,12 @@ jobs:
             \( -name '*.exe' -o -name '*.deb' -o -name '*.rpm' \) \
             -exec cp {} dist/assets/ \;
           ls -lh dist/assets
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist/assets/* --clobber
+          if gh release view "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/assets/* \
+              --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "${GITHUB_REF_NAME}" dist/assets/* \
+              --repo "$GITHUB_REPOSITORY" \
               --title "LynVault ${GITHUB_REF_NAME}" \
               --generate-notes
           fi
