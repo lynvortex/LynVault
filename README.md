@@ -1,8 +1,10 @@
-# LynVault 3.1.0
+# LynVault 3.2.0
 
-抗取证加密保险柜 — 基于 Tauri 2 + Rust 的桌面端加密文件管理系统。
+抗取证加密保险柜 — 基于 wry + tao 自封薄壳（Rust）的桌面端加密文件管理系统。
 
-**3.0.0 大版本亮点**：v6 流式分块格式（单文件上限从 256 MiB 提升至 1 TiB，加解密内存恒定约 4 MiB）、胁迫密码（反胁迫最后防线）、YubiKey 硬件密钥二因子（可选，零格式变更）、Tauri 2 迁移 + 核心库模块化重构、**音视频流式预览**（按需解密播放、明文不落盘）、读/加密流水线 + 导入提取进度、密钥驻留内存（防换出）、审计链头部锚点、cargo-fuzz 持续模糊测试。
+> **3.2.0 亮点**：Tauri 2 及其插件/配置/CLI 已彻底移除，`desktop/` 直接用 **wry + tao** 承载原有的 `ui/` HTML/CSS/JS 前端；`ui/tauri-shim.js` 提供 `window.__TAURI__` 兼容子集，底层走自写 IPC 白名单分发器。原有 egui 备用界面（`--gui` / 主界面无法启动时自动接管）保留不变。**可选二因子由 YubiKey 硬件密钥改为「文件密钥」**：用户选择任意本地文件作为二次密钥，不再依赖 PC/SC 硬件与 `libpcsclite`，保险柜格式保持不变。
+
+**3.0.0 大版本亮点**：v6 流式分块格式（单文件上限从 256 MiB 提升至 1 TiB，加解密内存恒定约 4 MiB）、胁迫密码（反胁迫最后防线）、可选硬件密钥二因子（3.2.0 起由文件密钥二因子取代，零格式变更）、Tauri 2 迁移（3.2.0 起由 wry + tao 取代）+ 核心库模块化重构、**音视频流式预览**（按需解密播放、明文不落盘）、读/加密流水线 + 导入提取进度、密钥驻留内存（防换出）、审计链头部锚点、cargo-fuzz 持续模糊测试。
 
 
 ## 核心功能
@@ -20,6 +22,7 @@
 - **认证方式**：
   - 纯密码模式
   - 密码 + 密钥文件双重认证（密钥文件可存储在 USB 等物理介质）
+  - 密码 + 文件密钥二次密钥（3.2.0，可选二因子；选择任意本地文件作为第二因子，详见「文件密钥二因子」）
 - **头部结构**：v5/v6 为 2048 字节固定头部（v4 为 1024 字节），包含 magic bytes、版本号、salt、分区表、锁定区、认证标签和签名，所有字段均校验完整性
 - **文件后缀**：默认使用 `.lyt`
 
@@ -30,7 +33,7 @@
 - 未使用的分区条目整体填充随机数据，与真实分区在结构上不可区分；打开时恒定遍历全部 8 个条目（恒定时间）
 - 支持动态添加/删除分区；删除分区时按 DoD 7-pass 擦除其索引区
 - 已知限制：分区别名以明文存储于头部（分区管理功能需要），真实分区数量可通过解析头部推断；删除分区时该分区的文件密文因无分区密码无法定位，无法一并擦除（详见「已知限制」）
-- 可将任一分区指定为**胁迫分区**（见「胁迫密码」）；为任一分区启用**YubiKey 硬件密钥二因子**（见「硬件密钥二因子」），与其他分区的密码认证互不影响
+- 可将任一分区指定为**胁迫分区**（见「胁迫密码」）；为任一分区启用**文件密钥二因子**（见「文件密钥二因子」），与其他分区的密码认证互不影响
 
 ### 3. 文件浏览与管理
 
@@ -150,15 +153,16 @@
 - **演练模式**：对保险柜的**临时副本**执行完整触发流程（真实开柜 + 真实覆写 + 重开验证「仅剩胁迫分区」），副本用后 DoD 擦除（创建失败同样清理，不残留暴露性文件名），原件零接触
 - ⚠️ **红线**：触发即其他分区数据永久销毁，**无任何找回手段**；密文本体默认**原地残留**（元数据级销毁 —— 不可解密但未被擦除，物理清理或整体销毁可一并擦除）。请务必先用演练模式熟悉机制。**任何分区（含主分区）都可被标记** —— 误把主分区标记为胁迫分区后，正常开柜即触发销毁，UI 已显式提醒
 
-### 15. 硬件密钥二因子（3.0.0，可选，基于 YubiKey）
+### 15. 文件密钥二因子（3.2.0，可选，取代硬件密钥）
 
-- **认证模型**：口令（Argon2id）+ YubiKey 挑战-响应（HMAC-SHA1，槽 2）两段**独立因子**。启用二因子的分区，开柜必须同时持有正确口令与物理钥匙
-- **零格式变更设计**：挑战从头部保留区的公开「挑战盐」HKDF 派生（64 字节，不落盘、无需存储；3.0.1 起该盐在创建保险柜时随机生成、**终生不变** —— 实测证明开柜轮换会使 data_key 的旧响应包裹永久不可解，二因子保险柜砖死）；响应经域分离 HKDF 混入 KEK 后再包裹 data_key —— 头部条目结构与普通分区完全一致，无任何「已启用」标志位；打开时对每个条目按「混合优先、普通兜底」双路径解包，**二因子分区与普通分区可共存**，不启用时行为与历史逐字节一致
-- **响应不出后端（3.0.1）**：20 字节响应只在 open / 改密 / 胁迫命令 / 启停二因子的后端路径内现场挑战硬件获得，WebView 全程不接触响应字节（3.0.0 曾把响应交给前端，构成对文件快照静态可重放的秘密）
-- **秒级启停**：启用 / 解除均为头部级操作（验证口令 + 钥匙触摸 + 换盐重新包裹），瞬间完成；「修改密码」自动保留二因子状态（不带钥匙触摸将明确拒绝，防误降级）
-- **前提配置**：YubiKey 槽 2 需配置为 HMAC-SHA1 挑战-响应凭证（`ykman otp chresp -H 2` 或 Yubico 个人化工具；固定使用槽 2，与 KeePassXC 同一约定）
-- **设备层**：PC/SC（CCID）直连 YubiKey OTP 应用 —— Windows 用系统 winscard，Linux 用 pcsc-lite；仅探测「名称含 YubiKey」的读卡器
-- ⚠️ **丢失风险**：钥匙丢失且响应不可复现时，**该分区数据永久无法打开**（与密钥文件同级风险；其他未启用分区不受影响）。UI 与文档均如实标注
+- **认证模型**：口令（Argon2id）+ 用户指定的本地文件两段**独立因子**。启用二因子的分区，开柜必须同时提供正确口令与**内容一致的该文件**（文件可放在 U 盘等移动介质）。
+- **响应派生（纯后端）**：对文件内容做流式 SHA-256（64 MiB 上限），与从头部公开挑战盐 HKDF 派生的 64 字节挑战做 `HMAC-SHA256(key=SHA-256(file), msg=challenge)`，取前 **20 字节**作为响应。响应由「文件内容 + 本保险柜挑战盐」确定派生，不落盘、不经 WebView 传输；文件摘要与响应均以 `Zeroizing` 包裹，用后清零。
+- **零格式变更设计**：沿用原 20 字节响应槽与域分离 KEK 混合（`mix_kek_with_response`）—— 启用二因子的分区，其 `data_key` 包裹在「响应混合 KEK」下，头部条目结构与普通分区完全一致，无任何「已启用」标志位；打开时按「混合优先、普通兜底」双路径解包，**二因子分区与普通分区可共存**，常量开销仅两次 GCM 解包。挑战盐位于头部保留区 9..41，创建时随机生成、**终生不变**（3.0.1 F19 后开柜不再轮换，保证文件密钥响应可稳定复现）。
+- **路径必须由原生对话框签发**：前端通过 `dialog_pick_file_key` 弹出原生「选择文件密钥」对话框，后端登记所选路径并签发一次性 128 位令牌；开柜 / 启用二因子命令须同时提供路径与令牌并逐条核验（TTL 10 分钟、用后即焚），被攻陷的 WebView 无法直接指定任意本地文件作为二次密钥。
+- **会话响应复用**：开柜或启用二因子成功后，20 字节响应驻留后端会话内存（关柜 / 锁屏 / 销毁 / 切换会话即刻清零）；改密、胁迫标记、解除二因子等会话内操作直接复用该响应，避免中途替换文件内容造成的 TOCTOU，也不要求重复选文件。
+- **秒级启停**：启用 / 解除均为头部级操作（验证当前分区口令 + 换盐重新包裹），瞬间完成；「修改密码」自动保留二因子状态（会话未持文件密钥响应时明确拒绝，防误降级）。
+- **从 3.1.1 硬件密钥迁移**：3.2.0 已移除 PC/SC（YubiKey）代码与 `libpcsclite` 依赖，**3.1.1 中以 YubiKey 启用二因子的分区无法在 3.2.0 中直接解锁或解除**。如需升级，请先用 3.1.1 打开对应分区并「解除硬件密钥二因子」，再升级到 3.2.0 重新设置文件密钥。
+- ⚠️ **丢失 / 改动风险**：文件密钥丢失或内容被任何方式改动后，响应无法复现，**该分区数据永久无法打开**（与密钥文件同级风险；其他未启用分区不受影响）。建议使用高熵随机文件（≥ 32 字节），妥善备份，并避免放在会被编辑或自动云同步改动的目录。UI 与文档均如实标注。
 
 ### 16. 性能与内存加固（3.0.0）
 
@@ -171,29 +175,39 @@
 ## 项目结构
 
 ```
-LynVault 3.0.0/
-├── Cargo.toml                 # Workspace 根配置
+LynVault 3.2.0/
+├── Cargo.toml                 # Workspace 根配置（3.2.0：[patch.crates-io] 指向 vendor/glib）
 ├── Cargo.lock
 ├── rust-toolchain.toml        # 工具链钉死（与 CI 一致，可复现构建）
-├── deny.toml                  # 3.0.0：cargo-deny（依赖漏洞 / 许可证 / 来源）
+├── deny.toml                  # 3.0.0：cargo-deny（依赖漏洞 / 许可证 / 来源；记录 glib 豁免）
+├── build-deb.sh               # 手工组装 .deb（版本号取自 desktop/Cargo.toml，输出到仓库根目录）
+├── build-rpm.sh               # 手工组装 .rpm（与 .deb 同一套载荷，输出到仓库根目录）
 ├── .github/workflows/ci.yml   # 3.0.0：CI 门禁（fmt / clippy / 双平台测试 / deny）
-├── src-tauri/                 # Tauri 2 桌面应用
-│   ├── Cargo.toml
-│   ├── tauri.conf.json        # Tauri 2 配置（capabilities 权限模型）
-│   ├── capabilities/
-│   │   └── default.json       # 3.0.0：细粒度权限声明（core / dialog / opener）
-│   ├── build.rs
+├── vendor/glib/               # 3.1.1（LV-06）：glib 0.18 回移植上游 variant_iter 修复，勿删除
+├── fuzz/                      # cargo-fuzz 目标与语料
+├── desktop/                   # 3.2.0：wry + tao 自封薄壳（原 src-tauri）
+│   ├── Cargo.toml             # 版本号单一来源（脚本 / CI / 资源文件由此派生）
+│   ├── build.rs               # 自写 Windows 资源构建（rc.exe：图标 / manifest / VERSIONINFO）
 │   ├── icons/                 # 应用图标
 │   ├── linux/                 # deb 打包资源
 │   │   ├── lynvault.desktop   # 桌面项模板（含 .lyt MIME 关联）
 │   │   └── lynvault-mime.xml  # .lyt MIME 类型定义
 │   └── src/
-│       ├── main.rs            # 入口 + 命令注册 + .lyt 启动参数解析 + 防截屏
-│       ├── commands.rs        # Tauri IPC 命令（会话 / 导入导出 / 分区 / 胁迫 / 二因子 / 设置）
+│       ├── main.rs            # 入口 + tao 事件循环 / wry WebView + 命令注册 + .lyt 启动参数 + 防截屏
+│       ├── bridge.rs          # 自写 IPC 白名单分发器 + UiEvent 事件队列 + JS 求值辅助
+│       ├── assets.rs          # 内嵌前端资源 + lynvault:// 自定义协议 + CSP 头
+│       ├── platform.rs        # 平台薄层（防截屏 HWND / MessageBox / ShellExecuteW / 已知目录）
+│       ├── commands.rs        # RPC 命令（会话 / 导入导出 / 分区 / 胁迫 / 二因子 / 设置）
 │       ├── commands/
 │       │   ├── media.rs       # 3.1.0：媒体流式预览协议 + 令牌表 + Range 解析（含单测）
 │       │   └── icon.rs        # 3.1.0：Windows 文件类型图标（GDI 句柄守卫）
-│       ├── yubikey.rs         # 3.0.0：YubiKey CCID 直连（HMAC-SHA1 挑战-响应）
+│       ├── gui/               # 3.1.0：egui 备用前端（不依赖 WebView，主窗口创建失败 / --gui 时接管；3.2.0 保留）
+│       │   ├── mod.rs         # 入口与 op_* 后台操作（同进程直调 vault-core，无 IPC）
+│       │   ├── app.rs         # eframe 状态机（启动扫描 → 解锁 / 新建 → 文件管理）
+│       │   └── theme.rs       # 对齐 ui/styles.css 的浅色主题
+│       ├── image_safety.rs    # 3.1.1（LV-05）：图片预览尺寸 / 解码预算上限（主 WebView 与备用 GUI 共用）
+│       ├── config_codec.rs    # LYCFG 配置容器（HMAC / DPAPI 两模式）
+│       ├── file_key.rs        # 3.2.0：文件密钥响应派生（流式 SHA-256 + HMAC，64 MiB 上限）
 │       ├── settings.rs        # 设置持久化（便携 / 用户目录二选一）
 │       ├── system_events.rs   # 锁屏/睡眠/注销监听（Windows）
 │       ├── clipboard_guard.rs # 开柜期间剪贴板即时清空（Windows）
@@ -217,24 +231,29 @@ LynVault 3.0.0/
 │       │   │   ├── ops_delete.rs  # 安全删除与自动整理触发
 │       │   │   ├── maintenance.rs # 改密码 / v4→v6 升级 / 体检 / 碎片整理 / 销毁
 │       │   │   ├── duress.rs      # 3.0.0：胁迫密码（标记 / 触发覆写 / 演练）
-│       │   │   └── yubikey.rs     # 3.0.0：硬件密钥二因子（启用 / 解除）
+│       │   │   └── file_key.rs    # 3.2.0：文件密钥二因子（启用 / 解除）
 │       │   ├── crypto.rs      # AES-256-GCM / Argon2id / HKDF / HMAC / 分块 AAD
 │       │   ├── index.rs       # 加密文件索引（含 v6 块布局字段）
 │       │   ├── lock.rs        # 防爆破锁定逻辑（错误计数 + 锁定区 HMAC）
 │       │   ├── audit.rs       # 操作审计日志（链式 HMAC）
-│       │   ├── wipe.rs        # DoD 安全擦除
+│       │   ├── wipe.rs        # DoD 安全擦除（3.1.1 LV-03：擦除前校验单链接，硬链接目标直接拒绝）
 │       │   ├── office.rs      # Office 文档文本提取
 │       │   └── error.rs       # 错误类型定义
 │       └── tests/
 │           ├── fixtures/      # 3.0.0：v4/v5 兼容夹具（格式回归守卫）
 │           └── vault_integration.rs  # 集成测试（70 项；另有 lib 单元测试 44 项）
-└── ui/                        # 前端界面（vanilla JS，无构建步骤）
-    ├── index.html             # 主界面
+└── ui/                        # 前端界面（vanilla JS，无构建步骤；编译期嵌入二进制）
+    ├── index.html             # 主界面（版本号与状态栏显示 3.2.0）
     ├── styles.css             # 样式（五主题渐变）
-    └── app.js                 # 交互逻辑（3.0.0：Tauri 2 桥接 / 胁迫 / 硬件密钥 UI）
+    ├── smoke-check.js         # 前端脚本静态自检
+    ├── tauri-shim.js          # 3.2.0：window.__TAURI__ 兼容层（core.invoke / event / window / dialog / opener）
+    ├── fonts/                 # 3.2.0：Noto Sans SC 子集（OFL-1.1，非中文 Windows 中文兜底）
+    └── app.js                 # 交互逻辑（胁迫 / 文件密钥 UI）
 ```
 
-## Tauri IPC 命令
+## RPC 命令（自写桥接）
+
+`ui/tauri-shim.js` 把 `window.__TAURI__` 子集映射为 `window.ipc.postMessage(JSON)`；`desktop/src/bridge.rs` 按**显式白名单**分发（未知命令直接拒绝），在工作线程执行、结果 / 进度事件经 `UiEvent` 回到 tao 事件循环再派发给页面。原命令表（行为与参数语义不变；`launch_gui_mode` 保留用于切换到内置 egui 备用界面）：
 
 | 命令 | 说明 |
 |---|---|
@@ -278,8 +297,9 @@ LynVault 3.0.0/
 | `get_duress_status` | **胁迫状态查询**（3.0.0）：当前分区是否带标记 + 分区总数 |
 | `duress_rehearsal` | **胁迫演练**（3.0.0）：对临时副本执行完整触发并验证，副本用后 DoD 擦除，原件零接触 |
 | `duress_scrub_partitions` | **胁迫物理清理**（3.0.1）：随机化其他分区条目 + 覆写其密文残留（需当前分区口令验证，双重确认，进度经 scrub-progress 事件） |
-| `enable_yubikey_2fa` / `disable_yubikey_2fa` | **硬件密钥二因子启用 / 解除**（3.0.0）：头部级重新包裹，需口令 + 钥匙触摸 |
-| `yubikey_status` | **硬件密钥状态**（3.0.0）：当前分区是否启用 + 设备是否在位 |
+| `dialog_pick_file_key` | **选择文件密钥**（3.2.0）：弹出原生单文件对话框，登记路径并签发一次性令牌 |
+| `enable_file_key_2fa` / `disable_file_key_2fa` | **文件密钥二因子启用 / 解除**（3.2.0）：头部级重新包裹；启用需口令 + 对话框令牌文件，解除需会话响应 |
+| `file_key_status` | **文件密钥状态**（3.2.0）：当前分区是否启用 + 会话响应是否就绪（不返回文件路径或响应字节） |
 | `mint_media_token` | **媒体流式预览令牌**（3.0.0）：校验扩展名白名单与分块布局后签发会话级令牌，自定义协议 `lynvault-media://` 凭其响应 Range 请求 |
 
 ## 设置持久化与主题（2.8.0）
@@ -294,13 +314,16 @@ LynVault 3.0.0/
 | 层 | 技术 |
 |---|---|
 | 前端 | HTML + CSS + JavaScript (vanilla，无构建步骤) |
-| 框架 | Tauri 2.x（3.0.0 迁移；capabilities 细粒度权限模型） |
+| 界面壳 | **wry 0.57 + tao 0.37** 自封薄壳（3.2.0 移除 Tauri 2；`lynvault://` 自定义协议 + 自写白名单 RPC） |
+| 兼容层 | `ui/tauri-shim.js`（`__TAURI__` 子集；`index.html` 中先于 `app.js` 加载） |
+| 备用界面 | egui / eframe 0.29（3.1.0 起保留；`--gui` 或主窗口全部降级失败时接管） |
 | 后端 | Rust 2021 Edition（工具链经 rust-toolchain.toml 钉死） |
 | 加密 | aes-gcm (AES-256-GCM) / argon2 (Argon2id, 64MB/3 iter) / hkdf / hmac / sha2 |
-| 硬件密钥 | pcsc（PC/SC CCID 直连 YubiKey OTP 应用，HMAC-SHA1 挑战-响应） |
+| 文件密钥二因子 | hmac / sha2 / zeroize（文件内容 + 挑战盐确定性派生 20 字节响应；无 PC/SC、无 libpcsclite 依赖） |
 | 内存安全 | zeroize (ZeroizeOnDrop) |
 | Office 解析 | calamine (Excel) / quick-xml (DOCX/PPTX) / zip |
-| 打包 | Tauri bundler（Windows .exe / .msi；Linux 单文件 .deb） |
+| 打包 | 无 bundler：Windows 由 `build.rs` 调 `rc.exe` 嵌入图标/manifest/版本；Linux 由 `build-deb.sh` / `build-rpm.sh` 手工组装 |
+| 依赖补丁 | `vendor/glib`（3.1.1 LV-06：经 `[patch.crates-io]` 生效的本地回移植修复） |
 
 ## 安全架构
 
@@ -329,7 +352,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 
 | 威胁 | 防御措施 |
 |---|---|
-| 暴力破解密码 | Argon2id 内存硬性 + 认证标签验证 + Tauri 端全局冷却 + 持久化防暴力锁定（2.3.0 起真正生效：5 次错误锁定 30 分钟；跨重启按系统时钟延续，见「已知限制」） |
+| 暴力破解密码 | Argon2id 内存硬性 + 认证标签验证 + 后端全局冷却 + 持久化防暴力锁定（2.3.0 起真正生效：5 次错误锁定 30 分钟；跨重启按系统时钟延续，见「已知限制」） |
 | 密文篡改 | AES-256-GCM 认证加密（主防线）+ 绑定头部的分区认证标签（头部篡改无条件检出） |
 | 密文移动攻击 | AAD 将每个密文块绑定到其导入时冻结的虚拟路径标识，无法在不同 vpath 间移动（重命名后仍可解密） |
 | 分区交换攻击 | 每个分区独立密钥，AAD 常量 `b"index"` 锁定索引数据 |
@@ -386,10 +409,10 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 | 分块密文截断 / 重排 / 跨文件块调包 | v6 每块的 AAD 绑定「冻结虚拟路径 + 块序号 + 总块数」：删块后长度与索引布局矛盾即拒绝，块交换因 vpath 不匹配必然认证失败（3.0.0） |
 | 分块布局参数注入（恶意索引） | 块数 / 块长的长度反推全程 checked 运算，末块明文长度必须落在 (0, 块大小] 区间，越界即拒绝（3.0.0） |
 | 胁迫场景下隐藏分区被带出 | 胁迫触发在返回会话**之前**完成其他分区条目的随机覆写；覆写 I/O 失败时开柜直接失败（fail-closed，宁可可疑报错）（3.0.0） |
-| 他人在已解锁机器上恶意设置胁迫标记 / 误降级二因子 | 标记 / 解除 / 二因子启停均要求当前分区密码验证（响应参与验证路径）；「修改密码」在启用二因子却未提供钥匙触摸时明确拒绝（3.0.0） |
-| 硬件密钥响应被伪造 / 重放 | 响应为钥匙内部密钥对「盐派生挑战」的 HMAC-SHA1 计算，无法离线伪造；响应仅作为 KEK 混合输入，不落盘不落日志。3.0.1：响应**不离开后端进程**（开柜/改密等命令现场挑战硬件），被攻陷 WebView 无法索取响应字节；挑战盐终生不变，对旧文件快照的「重放」因此无从绕过钥匙在位要求（3.0.0/3.0.1） |
+| 他人在已解锁机器上恶意设置胁迫标记 / 误降级二因子 | 标记 / 解除 / 二因子启停均要求当前分区密码验证（响应参与验证路径）；「修改密码」在启用二因子却无会话文件密钥响应时明确拒绝（3.0.0/3.2.0） |
+| 文件密钥响应被指定任意文件 / 伪造 | 响应由「用户经原生对话框选定的文件内容 + 挑战盐」HMAC-SHA256 派生，路径须经一次性对话框令牌核验；响应**不离开后端进程**（开柜/改密等命令现场派生并驻留会话内存，零化清理），被攻陷 WebView 无法索取响应字节或指定任意文件；挑战盐终生不变，对旧文件快照的「重放」无法绕过持有正确文件的要求（3.2.0） |
 | 二因子状态在头部暴露（「哪个分区更值钱」） | 零格式变更设计：启用二因子只改变包裹 KEK 的派生方式，头部条目结构与普通分区完全一致，无任何标志位（3.0.0） |
-| Tauri 2 权限面过宽 | capabilities 细粒度声明：opener 仅允许 GitHub 仓库 URL，窗口动作逐项授权，对话框经插件权限集（3.0.0） |
+| 壳层权限面过宽 | 3.2.0 起无 Tauri capabilities：自写 RPC **显式白名单**（未知命令拒绝）；外链仅允许 `https://github.com/lynvortex/LynVault*`（ShellExecuteW）；窗口动作逐项映射；对话框由后端 rfd 弹出并签发一次性令牌；内嵌资源仅精确白名单文件，CSP 经协议响应头下发并收紧（去掉 `ipc:` 网络源） |
 | 审计尾部截断 / 索引回滚不可检 | 头部保留区审计计数锚点：开柜比对索引实际条目数，不一致显式告警。3.0.1 如实更正：锚点不在 auth_tag 绑定范围内（保留区按规范形置零重建），头部签名在多分区场景只校验不强制 —— 锚点是尽力而为的告警提示，攻击者需回滚整个文件才能绕过（全文件回滚窗口见「已知限制」）（3.0.0/3.0.1 更正） |
 | 密钥被换出到 pagefile | 会话密钥装箱 + VirtualLock/mlock 驻留，Drop 先解锁再清零；锁页失败降级为装箱 + 清零（3.0.0） |
 | 流式预览被用作批量读取原语 | 预览凭会话级令牌（关柜作废、上限 64 个）+ 扩展名白名单 + 仅分块布局 + 单窗口 16 MiB 封顶；信任模型与 load_file_content 一致（3.0.0） |
@@ -419,7 +442,8 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 - 剪贴板保护（2.8.0）为 Windows 专属：开柜期间全系统剪贴板内容即时清空（含 Win+V 历史），在其他软件里复制的内容同样被清空；已清空内容不可恢复。
 - 媒体流式预览令牌（3.0.0 引入，3.1.0 调整语义）为**闲置过期**：令牌随会话签发、闲置 15 分钟失效，播放中每次 Range 请求都会续期（3.1.0 起为滑动窗口；旧实现按签发时刻固定过期，超过 15 分钟的音视频必然中途 404）；关柜 / 锁定 / 销毁 / 会话被顶替即全部作废，明文不落盘（响应 `Cache-Control: no-store`）。
 - 系统锁屏 / 睡眠 / 注销自动关闭（2.8.0）为 Windows 专属（Linux 桌面的 logind 事件暂未支持）；睡眠触发时的关闭为尽力而为（受系统给应用的处理时间窗限制，索引落盘沿用崩溃安全顺序，中断不会损坏文件）。
-- 口令经 Tauri IPC 传输：`String` 在 WebView JS 堆、IPC JSON、serde 反序列化缓冲中存在多份无法零化的副本，命令层的 `zeroize` 只覆盖最后一跳 —— 这是 Tauri 架构限制（3.0.0 已迁移 Tauri 2，该限制本质不变），信任模型上与「本机存在恶意同用户进程即全面失守」一致（2.8.2 起在文档中如实声明）。
+- 口令经 WebView IPC（`window.ipc.postMessage` JSON）传输：`String` 在 WebView JS 堆、IPC JSON、serde 反序列化缓冲中存在多份无法零化的副本，命令层的 `zeroize` 只覆盖最后一跳 —— 这是 WebView 架构限制（3.2.0 改用 wry/tao 后本质不变），信任模型上与「本机存在恶意同用户进程即全面失守」一致（2.8.2 起在文档中如实声明）。
+- 3.2.0 兼容层（`ui/tauri-shim.js`）只实现前端实际用到的 `__TAURI__` 子集；`--gui` /「GUI启动」仍进入 egui 备用界面。若 WebView2 Runtime 缺失/损坏，主窗口全部降级重试失败后先以原生 MessageBox 给出原因与 Evergreen Runtime 安装指引，再切换 egui 备用界面（OpenGL 不可用的极老环境仍可能无法显示备用界面）。
 - 索引虚拟路径键**大小写敏感**：`/A.txt` 与 `/a.txt` 可共存（Linux 语义）。3.0.1（#30）起**创建/改名/移动路径在同父目录做大小写不敏感查重**（保险柜文件可能跨机器迁移，检查在所有平台生效），存量柜中的历史共存条目不受影响 —— 提取到 Windows 时仍按「目标已存在」失败计数反馈，覆盖需显式确认。
 - vpath 允许 `:` 等字符（仅禁控制字符/反斜杠/点段）：提取时由文件名清洗兜底，柜内名与落地名可能因清洗而不同。收紧字符集会使存量保险柜中含此类字符的条目无法访问，故保持宽松。
 - **v6 格式（3.0.0）旧版本 LynVault 无法打开**（v4/v5 保险柜继续兼容）；注意**修改密码（含 v4→v6 升级重加密）不保护已被攻击者事先复制的旧副本**——旧密文仍可用旧口令解，这是所有改密码实现的固有语义；v5 执行「修改密码」即自动升级 v6（仅头部重写、秒级，旧版将无法再打开该柜）；v4 改密码直达 v6（一次性全库重加密，需约 2× 磁盘空间）。v6 保险柜中的存量 v4/v5 时代文件保持 Legacy 整段布局，其单文件 256 MiB 内存上限依旧适用；新导入文件（非空）一律分块布局（上限 1 TiB）。
@@ -431,59 +455,95 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 - **头部写入撕裂保护（3.0.1 #1 修复，原「头部写入非原子」）**：所有对已存在保险柜的原地头部更新（改密 / 索引落盘 / 增删分区 / 锁定计数）现经**日志边车**（`<保险柜>.hdr.journal`）三步协议 —— 完整新头部快照先落盘，再原地覆写，成功后删日志；任意一步中断，下次打开自动收敛（日志完好 → 恢复/完成写入；日志撕裂 → 清理）。残余限制：日志边车在文件同目录多出一个 `.hdr.journal` 文件（含完整头部字节，无密钥不可解读），且恢复依赖「下一次打开」发生 —— 若撕裂后文件从未被打开，边车保持待恢复状态（无副作用）。3.1.0：边车读取改为**有界** —— 超过头部最大尺寸（2048 字节）的日志不再读入内存，直接按撕裂日志清理（此前 `std::fs::read` 无上限，超大边车可让打开路径 OOM）。
 - **胁迫触发的可观测性**：触发时额外重写一次头部（约 2 KiB）；对磁盘监控型取证而言与普通开柜后修改头部无法区分，但不伪装成「毫无写入」。
 - **开柜内存峰值**：8×Argon2id 各 64 MB ≈ 512 MB 峰值（低配机器按核数回落，1 核仅 64 MB）；极低内存设备分配失败时 Rust 分配器直接 abort（不可捕获）→ 进程退出，无数据损坏（崩溃安全顺序未涉及内存）。
-- **硬件密钥二因子（3.0.0）为可选项**：YubiKey 槽 2 需预先配置为 HMAC-SHA1 挑战-响应凭证；钥匙丢失且响应不可复现时该分区数据永久无法打开；钥匙在位校验失败（未配置槽位 / 未触摸）按开柜失败处理。PC/SC 服务不可用时设备探测静默降级为「不在位」，不影响纯密码路径。
-- Tauri 2（3.0.0）在 Linux 侧要求 `libwebkit2gtk-4.1`（此前为 4.0）；口令经 IPC 存在多份副本的 Tauri 架构性限制在 v2 下依然存在（raw IPC 只覆盖部分路径），信任模型不变。
+- **文件密钥二因子（3.2.0）为可选项**：须通过原生对话框选定本地文件；文件丢失或内容改动导致响应不可复现时该分区数据永久无法打开；开柜时未在「解锁失败」提示中选择文件密钥，按普通密码错误处理。已启用旧 YubiKey 二因子的分区须先用 3.1.1 解除后再升级。
+- 3.2.0 移除 Tauri 后，Linux 侧仍经 wry 的 WebKitGTK 后端依赖 `libwebkit2gtk-4.1` + `libgtk-3.0`（rpm/deb 依赖保留）；口令经 IPC 存在多份副本的 WebView 架构性限制依然存在，信任模型不变。
 
+
+## 3.1.1 安全修复
+
+本轮依据漏洞审计报告（4 中危 + 3 低危 + 6 个失维护依赖；OSV 查询覆盖 733 个依赖版本对）逐项修复 LV-01 ~ LV-07，改动全部相对 3.1.0 基线（提交 `4a73eeb`）。
+
+| 编号 | 级别 | 位置 | 修复内容 |
+|---|---|---|---|
+| LV-01 | 中危 | `desktop/src/commands.rs` | 「保存设置」的安全降级口令校验补上 `check_auth_cooldown()`，与其余口令校验入口同一水位，消除该入口缺少认证冷却的暴力尝试窗口。 |
+| LV-02 | 中危 | `desktop/src/config_codec.rs` | DPAPI 输出缓冲改按 DPAPI 合约用 `LocalFree` 释放（原 `CoTaskMemFree` 属 COM 分配器，分配器不匹配可造成堆损坏）；解密明文在释放前显式清零。windows 0.57 的 `LocalFree` 形参为 `Param<HLOCAL>`，`Some(HLOCAL(..))` 写法在 MSVC 目标无法编译（Linux 交叉检查覆盖不到 `cfg(windows)` 路径），本版一并修正，x64 / x86 两个 Windows 目标实测编译通过。 |
+| LV-03 | 中危 | `crates/vault-core/src/wipe.rs` | 新增 `ensure_single_file_link`：擦除全程基于同一个已打开的文件句柄，Unix 校验 `nlink == 1`、Windows 校验 `NumberOfLinks == 1`，硬链接指向的文件直接拒绝擦除，避免「覆写链接目标」的攻击；配套回归测试覆盖「拒绝擦除硬链接且不破坏共享内容」。 |
+| LV-04 | 中危 | `desktop/src/main.rs` | Linux 日志加固：日志目录要求非符号链接、属主为当前用户且权限收敛到 `0700`；会话日志以 `O_NOFOLLOW` + `0600` 打开，并校验 `is_file() && nlink == 1` 后才写入。首选 `$XDG_STATE_HOME/LynVault/logs`，次选 `~/.local/state/LynVault/logs`，用户目录不可用才回退临时目录 —— 防止日志轮转被符号链接引导去覆写任意文件。 |
+| LV-05 | 低危 | `desktop/src/image_safety.rs`（新增） | 图片预览资源上限：单边 ≤ 8192 像素、解码预算 ≤ 256 MiB；主 WebView 与备用 GUI 共用同一模块，超大图在解码前即被拒绝，避免解码期 OOM。 |
+| LV-06 | 低危 | `vendor/glib` + 根 `Cargo.toml` + `deny.toml` | RUSTSEC-2024-0429 / GHSA-wrw7-89jp-8q8g（glib `variant_iter` 未定义行为）：wry/tao 在 Linux 侧仍使用 gtk-rs 0.18，没有 glib ≥ 0.20 的兼容升级路径，改为在 `vendor/glib` 回移植上游 0.20 修复（`variant_iter.rs` 两行：可变指针 + `&mut` 输出参数），经 `[patch.crates-io]` 生效，`deny.toml` 记录带原因的豁免。**构建时勿删除 `vendor/glib`**。 |
+| LV-07 | 低危 | `desktop/src/commands.rs`、`file_key.rs`、`gui/mod.rs` | 口令、文件密钥摘要与挑战-响应缓冲统一用 `zeroize::Zeroizing` 包裹，离开作用域即清零，不留未零化的秘密副本（3.2.0 文件密钥沿用同一纪律）。 |
+
+版本号已统一为 `3.2.0`：`desktop/Cargo.toml`（3.2.0 起为唯一来源，打包脚本与 exe 资源均由此派生）、`crates/vault-core/Cargo.toml`、`ui/index.html`（标题与状态栏）与 `Cargo.lock`。
+
+**验证状态（如实说明）**
+- `cargo check --workspace --all-targets`：通过。
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`：通过。
+- `cargo test -p vault-core --lib`：44 项通过（含 LV-03 新增回归测试）。
+- `cargo test --workspace`（含 70 项集成测试）：中断前依次通过，未跑完，**不视为完整通过**。
+- 3.1.1 交付时未产出任何安装包；本次发布构建补齐 Windows x64 / x86 与 Linux `.deb` / `.rpm` 四份产物（构建命令见下节），Windows 侧 DPAPI 与 Win32 文件句柄路径由此获得实际编译验证，**运行时行为仍未在真机逐项验证**。
 
 ## 编译与打包
 
 ### Windows
 
 ```bash
-# 安装 Tauri CLI
-cargo install tauri-cli
+# 64 位（本机 MSVC 目标，前端资源与图标/manifest/版本信息已内嵌，产物为单文件）
+cargo build --release --locked -p LynVault
+#  → target/release/LynVault.exe
 
-# 在 src-tauri/ 下直接构建可执行文件（前端资源已内嵌，产物为单文件）
-cargo build --release
-
-# 或构建发布版安装包（NSIS/MSI）
-cargo tauri build
+# 32 位
+rustup target add i686-pc-windows-msvc
+cargo build --release --locked -p LynVault --target i686-pc-windows-msvc
+#  → target/i686-pc-windows-msvc/release/LynVault.exe
+# 说明：3.2.0 已无 Tauri CLI / bundler；exe 图标与 VERSIONINFO 由 desktop/build.rs
+# 调用 Windows SDK rc.exe 编译 .res 并经 cargo:rustc-link-arg 嵌入（需安装 Windows SDK）。
 ```
 
-产物：`target/release/LynVault.exe`。单文件即可运行，无需安装；目标机器需具备 WebView2 Runtime（Win 10 1803+ 通常已预装）。
+产物：`target/[<目标三元组>/]release/LynVault.exe`。单文件即可运行，无需安装；目标机器需具备 WebView2 Runtime（Win 10 1803+ 通常已预装）。**发布产物按 `LynVault-<版本>-win64.exe` / `LynVault-<版本>-win32.exe` 复制到仓库根目录**（`--locked` 保证与 `Cargo.lock` 一致；根 `Cargo.toml` 的 `[patch.crates-io]` 依赖 `vendor/glib`，该目录不可缺失）。
 
-> **无 Windows 机器时可在 Linux 上交叉编译**（已验证）：`cargo install cargo-xwin`、`rustup target add x86_64-pc-windows-msvc` 后于 `src-tauri/` 执行 `cargo xwin build --release --target x86_64-pc-windows-msvc`，得到 `target/x86_64-pc-windows-msvc/release/lynvault-rs.exe`（PE32+ GUI，图标 / 版本信息 / manifest 均已嵌入，可直接改名为 `LynVault.exe` 分发）。宿主机需具备 `clang-cl`、`lld-link`、`llvm-rc`（或 `windres`）与 `makensis`（仅打包安装包时需要）。
+> **无 Windows 机器时可在 Linux 上交叉编译**：`cargo install cargo-xwin`、`rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc` 后于仓库根目录执行 `cargo xwin build --release --locked -p LynVault --target <三元组>`，得到 `target/<三元组>/release/LynVault.exe`。宿主机需具备 `clang-cl`、`lld-link` 与 `rc.exe` 兼容的 `llvm-rc`（3.2.0 自写 build.rs 默认查找 Windows SDK rc.exe，可通过环境变量 `RC` 指定 llvm-rc）。3.1.1 交付时该路径停在 cargo-xwin 下载 MSVC CRT 阶段，**未经实测**；本版本的 Windows 产物在 Windows 主机原生 MSVC 工具链（VS Build Tools + Windows SDK 10.0.26100）构建。
 
 ### Linux
 
 ```bash
-# 构建依赖（Debian/Ubuntu，3.0.0 起 Tauri 2 需要 webkit2gtk-4.1）
+# 构建依赖（Debian/Ubuntu；3.2.0 起 wry 的 Linux 后端仍需要 webkit2gtk-4.1 + gtk3）
 sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev \
-    build-essential curl wget file libssl-dev libpcsclite-dev
+    build-essential curl wget file rpm
 
-cargo install tauri-cli
-cd src-tauri && cargo tauri build --bundles deb
+# 先出发布二进制（LV-06 依赖 vendor/glib 补丁；wry→gtk 链仍需要，勿删该目录）
+cargo build --release --locked -p LynVault
+
+# .deb —— 仓库脚本手工组装，直接输出到仓库根目录
+LYNVAULT_BIN=target/release/LynVault ./build-deb.sh
+
+# .rpm —— 同一套载荷，需 rpmbuild（apt install rpm），同样输出到仓库根目录
+LYNVAULT_BIN=target/release/LynVault ./build-rpm.sh
 ```
 
-产物：`target/release/bundle/deb/lyn-vault_<版本>_amd64.deb`。安装：
+> 3.2.0 已无 Tauri bundler：`build-rpm.sh` 与 `build-deb.sh` 使用同一个二进制与同一组 desktop / MIME / 图标资源，版本号均读自 `desktop/Cargo.toml`；依赖由 rpm 按二进制的 `NEEDED` 自动生成（wry 仍链接 `libwebkit2gtk-4.1.so.0`、`libgtk-3.so.0` 等；3.2.0 起不含 `libpcsclite.so.1`），安装时由目标发行版解析提供者。
+
+产物：`lyn-vault_<版本>_amd64.deb` 与 `lyn-vault-<版本>-1.x86_64.rpm`（两者都输出到仓库根目录，版本号取自 `desktop/Cargo.toml`）。安装：
 
 ```bash
 sudo dpkg -i lyn-vault_<版本>_amd64.deb   # 若提示依赖缺失，执行 sudo apt-get -f install
+sudo rpm -Uvh lyn-vault-<版本>-1.x86_64.rpm   # 或 sudo dnf install ./lyn-vault-<版本>-1.x86_64.rpm
 ```
 
-安装后由 `/usr/share/mime/packages/lynvault.xml` 与 `lyn-vault.desktop` 将 `.lyt` 注册为 `application/x-lynvault-vault`，双击 `.lyt` 直达密码输入；文件列表使用内置文件类型图标。运行时依赖含 `libpcsclite1`（YubiKey 硬件密钥功能；缺省安装不影响其余功能）。
+安装后由 `/usr/share/mime/packages/lynvault.xml` 与 `lyn-vault.desktop` 将 `.lyt` 注册为 `application/x-lynvault-vault`，双击 `.lyt` 直达密码输入；文件列表使用内置文件类型图标。3.2.0 起运行时不再依赖 `libpcsclite1`。`.rpm` 与 `.deb` 携带同一套二进制、桌面项与 MIME 定义，文件关联语义一致。
 
 ## 系统要求
 
 **通用**
 - Rust 工具链（rustup，版本由 `rust-toolchain.toml` 钉死）+ MSVC Build Tools（Windows）
 - 复现验证：`cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test`
+- `[patch.crates-io]` 指向 `vendor/glib`（LV-06 回移植补丁），构建前请勿删除该目录；`Cargo.lock` 已锁定，构建建议统一带 `--locked`
 
 **Windows**
 - Windows 10 1803+
 - WebView2 Runtime（Win 10 1803+ 通常已预装）
-- 构建产物：`target/release/LynVault.exe`（workspace 根目录 target）；**发布产物复制到仓库根目录**（`LynVault-<版本>-win64.exe`，32 位为 `-win32.exe`）
+- 构建产物：`target/release/LynVault.exe`（workspace 根目录 target，x64）与 `target/i686-pc-windows-msvc/release/LynVault.exe`（x86）；**发布产物复制到仓库根目录**（`LynVault-<版本>-win64.exe`，32 位为 `-win32.exe`）
 
 **Linux**
-- 面向 Debian/Ubuntu 的 `.deb`，运行时依赖 `libwebkit2gtk-4.1-0`、`libgtk-3-0`（3.0.0 起切换到 webkit2gtk-4.1；安装包已声明，apt 自动解析）
-- 构建产物：`target/release/bundle/deb/lyn-vault_<版本>_amd64.deb`；或用仓库根目录的 `build-deb.sh` 手工组装（.deb 输出到仓库根目录）
+- 面向 Debian/Ubuntu 的 `.deb`，运行时依赖 `libwebkit2gtk-4.1-0`、`libgtk-3-0`（3.2.0 的 wry 仍需要；安装包已声明，apt 自动解析）
+- 面向 Fedora / RHEL / openSUSE 的 `.rpm`（x86_64），运行时依赖由 rpm 按二进制的 `NEEDED` 自动生成
+- 构建产物：deb 用仓库根目录的 `build-deb.sh` 手工组装（输出到仓库根目录，命名 `lyn-vault_<版本>_amd64.deb`）；rpm 用 `build-rpm.sh`（`apt install rpm` 提供 rpmbuild，输出 `lyn-vault-<版本>-1.x86_64.rpm` 到仓库根目录）

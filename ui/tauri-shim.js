@@ -1,0 +1,164 @@
+// LynVault 3.2.0 — wry + tao 兼容层（在 app.js 之前加载）
+//
+// 仅提供 app.js 实际使用的 window.__TAURI__ 子集：
+//   __TAURI__.core.invoke
+//   __TAURI__.event.listen
+//   __TAURI__.window.getCurrentWindow() / LogicalSize / onDragDropEvent
+//   __TAURI__.dialog.open / save
+//   __TAURI__.opener.openUrl
+// 底层：window.ipc.postMessage(JSON) → Rust bridge 白名单 RPC 分发器；
+// Rust 侧通过 evaluate_script 调用 window.__LYNV__.onResponse / onEvent。
+(function () {
+    'use strict';
+
+    if (window.__TAURI__ && window.__TAURI__.core) return; // 防重复加载
+
+    const pending = new Map();
+    let nextId = 1;
+
+    function invoke(cmd, args) {
+        return new Promise(function (resolve, reject) {
+            const id = nextId++;
+            pending.set(id, { resolve: resolve, reject: reject });
+            try {
+                if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
+                    throw new Error('WebView IPC 不可用');
+                }
+                window.ipc.postMessage(JSON.stringify({
+                    id: id,
+                    cmd: String(cmd),
+                    args: args === undefined ? {} : args,
+                }));
+            } catch (e) {
+                pending.delete(id);
+                reject(String(e && e.message ? e.message : e));
+            }
+        });
+    }
+
+    const listeners = Object.create(null);
+    const dragHandlers = [];
+
+    function onEvent(name, payload) {
+        if (name === 'lynvault://drag-drop') {
+            dragHandlers.slice().forEach(function (h) {
+                try { h({ payload: payload }); } catch (e) { console.error('[LynVault] drag handler:', e); }
+            });
+            return;
+        }
+        const list = listeners[name];
+        if (!list) return;
+        list.slice().forEach(function (h) {
+            try { h({ event: name, id: 0, payload: payload }); }
+            catch (e) { console.error('[LynVault] event handler:', e); }
+        });
+    }
+
+    window.__LYNV__ = {
+        onResponse: function (id, ok, data) {
+            const p = pending.get(id);
+            if (!p) return;
+            pending.delete(id);
+            if (ok) p.resolve(data);
+            else p.reject(data);
+        },
+        onEvent: onEvent,
+    };
+
+    function eventListen(name, handler) {
+        if (!listeners[name]) listeners[name] = [];
+        listeners[name].push(handler);
+        return Promise.resolve(function () {
+            const arr = listeners[name];
+            if (!arr) return;
+            const i = arr.indexOf(handler);
+            if (i >= 0) arr.splice(i, 1);
+        });
+    }
+
+    function LogicalSize(width, height) {
+        this.width = width;
+        this.height = height;
+        this.type = 'Logical';
+    }
+
+    function makeWindowApi() {
+        return {
+            minimize: function () { return invoke('plugin:window|minimize'); },
+            maximize: function () { return invoke('plugin:window|maximize'); },
+            unmaximize: function () { return invoke('plugin:window|unmaximize'); },
+            close: function () { return invoke('plugin:window|close'); },
+            isMaximized: function () { return invoke('plugin:window|is_maximized'); },
+            center: function () { return invoke('plugin:window|center'); },
+            setFocus: function () { return invoke('plugin:window|set_focus'); },
+            show: function () { return invoke('plugin:window|show'); },
+            unminimize: function () { return invoke('plugin:window|unminimize'); },
+            setAlwaysOnTop: function (v) {
+                return invoke('plugin:window|set_always_on_top', { value: !!v });
+            },
+            startDragging: function () { return invoke('plugin:window|start_dragging'); },
+            setSize: function (size) {
+                const w = size && (size.width !== undefined ? size.width : size.w);
+                const h = size && (size.height !== undefined ? size.height : size.h);
+                return invoke('plugin:window|set_size', { width: Number(w), height: Number(h) });
+            },
+            onDragDropEvent: function (handler) {
+                dragHandlers.push(handler);
+                return Promise.resolve(function () {
+                    const i = dragHandlers.indexOf(handler);
+                    if (i >= 0) dragHandlers.splice(i, 1);
+                });
+            },
+        };
+    }
+
+    window.__TAURI__ = {
+        core: { invoke: invoke },
+        event: { listen: eventListen },
+        window: {
+            getCurrentWindow: makeWindowApi,
+            getCurrent: makeWindowApi,
+            LogicalSize: LogicalSize,
+        },
+        dialog: {
+            open: function (opts) {
+                return invoke('plugin:dialog|open', { options: opts || {} });
+            },
+            save: function (opts) {
+                return invoke('plugin:dialog|save', { options: opts || {} });
+            },
+        },
+        opener: {
+            openUrl: function (url) {
+                return invoke('plugin:opener|open_url', { url: String(url) });
+            },
+        },
+    };
+
+    // ── 无边框窗口拖拽区域（data-tauri-drag-region 兼容）──
+    // Tauri 原生处理该属性；这里在捕获阶段模拟：按住非交互区域拖动窗口，
+    // 双击切换最大化 / 还原；按钮、链接、输入框不触发。
+    document.addEventListener('mousedown', function (e) {
+        if (e.button !== 0 || e.detail > 1) return;
+        const target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const region = target.closest('[data-tauri-drag-region]');
+        if (!region) return;
+        if (target.closest('button, a, input, select, textarea, [data-no-drag]')) return;
+        e.preventDefault();
+        invoke('plugin:window|start_dragging').catch(function () {});
+    }, true);
+
+    document.addEventListener('dblclick', function (e) {
+        const target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const region = target.closest('[data-tauri-drag-region]');
+        if (!region) return;
+        if (target.closest('button, a, input, select, textarea, [data-no-drag]')) return;
+        invoke('plugin:window|is_maximized')
+            .then(function (max) {
+                return invoke(max ? 'plugin:window|unmaximize' : 'plugin:window|maximize');
+            })
+            .catch(function () {});
+    }, true);
+})();

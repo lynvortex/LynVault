@@ -27,11 +27,11 @@ pub(crate) const SIGNED_LENGTH_V5: usize = 1984;
 /// v4 头部不写此区（保持全 0 = 无锚点，仅信封格式启用）。
 pub(crate) const AUDIT_COUNT_OFFSET: usize = 41;
 
-/// 3.0.0（M-2 审计修复）：v5/v6 头部保留区中的硬件密钥挑战盐偏移（9..41，32 字节）。
-/// 挑战 = HKDF(挑战盐)——盐在签名覆盖范围内（防篡改、公开无妨），**每次成功开柜
-/// 轮换**，响应因此一次性（旧响应立即失效）。v4 头部不使用（保留区保持全 0，
-/// 二因子不支持 v4）。v5 存量柜保留区为全 0 → 首次开柜轮换后即生效。
-pub(crate) const YK_SALT_OFFSET: usize = 9;
+/// 3.2.0：v5/v6 头部保留区中的文件密钥挑战盐偏移（9..41，32 字节）。
+/// 挑战 = HKDF(挑战盐)——盐在签名覆盖范围内（防篡改、公开无妨），
+/// 创建时随机生成、终生不变（3.0.1 F19 后开柜不再轮换，保证文件密钥响应
+/// 可稳定复现）。v4 头部不使用（保留区保持全 0，二因子不支持 v4）。
+pub(crate) const FILE_KEY_SALT_OFFSET: usize = 9;
 pub(crate) const SIGNATURE_OFFSET_V5: usize = 1984;
 /// v5 分区条目中的包裹密钥字段：nonce(12) + data_key 密文(32) + GCM tag(16)
 pub(crate) const WRAPPED_KEY_SIZE: usize = 60;
@@ -73,7 +73,7 @@ pub(crate) use crate::chunk::CHUNK_SIZE_V6;
 // v4 与 v5/v6 的 magic / 版本 / 保留区 / 保险柜 salt / 条目数位置一致。
 /// 保险柜 salt 偏移（头部公开字段，与 read_lock_info 同级）
 pub(crate) const SALT_OFFSET: usize = 73;
-/// 保险柜 salt 长度（亦为硬件密钥挑战盐长度）
+/// 保险柜 salt 长度（亦为文件密钥挑战盐长度）
 pub(crate) const SALT_LEN: usize = 32;
 /// 头部前缀长度 = magic(8) + version(1) + 保留区(64) + salt(32)
 pub(crate) const HEADER_PREFIX_LEN: usize = 105;
@@ -81,8 +81,8 @@ pub(crate) const HEADER_PREFIX_LEN: usize = 105;
 pub(crate) const ENTRY_COUNT_OFFSET: usize = 105;
 /// 第一个分区条目的起始偏移
 pub(crate) const ENTRY_BASE: usize = 106;
-/// 硬件密钥挑战盐字段结束偏移（9 + 32 = 41）
-pub(crate) const YK_SALT_END: usize = YK_SALT_OFFSET + SALT_LEN;
+/// 文件密钥挑战盐字段结束偏移（9 + 32 = 41）
+pub(crate) const FILE_KEY_SALT_END: usize = FILE_KEY_SALT_OFFSET + SALT_LEN;
 /// 锁定区大小：count(1) + until(8) + HMAC(32)
 pub(crate) const LOCK_REGION_SIZE: usize = 41;
 pub(crate) const MAX_IMPORT_DEPTH: usize = 64;

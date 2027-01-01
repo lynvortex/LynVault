@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# 组装 lyn-vault_<版本>_amd64.deb（在 WSL Ubuntu-22.04 内运行）
-# 结构参照 2.8.2 官方 bundler 产物；差异：webkit2gtk-4.1（Tauri 2）+ 新增 pcsclite 依赖
+# 组装 lyn-vault_<版本>_amd64.deb（在 WSL Ubuntu-22.04 内运行；3.2.0：wry+tao 壳）
+# 3.2.0：Tauri bundler 已移除，结构沿用 2.8.2 手工组装；运行时仍依赖
+# webkit2gtk-4.1 + gtk3（wry 的 Linux WebView 后端）
 #
 # 3.0.1（#39 修复）：
-# - 版本号从 src-tauri/tauri.conf.json 读取（旧实现硬编码 "3.0.0"，今天运行
-#   会产出标 3.0.0 的 deb）；
+# - 版本号从 desktop/Cargo.toml 读取（3.2.0 起取代 tauri.conf.json）；
 # - SRC 取脚本自身所在目录（旧实现指向旧检出 "LynVault 3.0.0"，产出自
 #   过期源码）；
 # - STAGE 改 mktemp -d（旧固定 /tmp/deb-stage 在多用户环境可被预置符号
@@ -15,9 +15,10 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${LYNVAULT_BIN:-/root/lynv-target/release/LynVault}"
 
-VERSION="$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' "$SRC/src-tauri/tauri.conf.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')"
+# 3.2.0：版本号单一来源 = desktop/Cargo.toml 的 [package].version
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$SRC/desktop/Cargo.toml" | head -1)"
 if [ -z "$VERSION" ]; then
-    echo "错误：无法从 tauri.conf.json 解析版本号" >&2
+    echo "错误：无法从 desktop/Cargo.toml 解析版本号" >&2
     exit 1
 fi
 
@@ -39,17 +40,17 @@ mkdir -p "$STAGE/DEBIAN" \
 install -m 755 "$BIN" "$STAGE/usr/bin/lyn-vault"
 
 # desktop / mime（沿用仓库模板，与 2.8.2 bundler 产物一致）
-cp "$SRC/src-tauri/linux/lynvault.desktop" "$STAGE/usr/share/applications/lyn-vault.desktop"
-cp "$SRC/src-tauri/linux/lynvault-mime.xml" "$STAGE/usr/share/mime/packages/lynvault.xml"
+cp "$SRC/desktop/linux/lynvault.desktop" "$STAGE/usr/share/applications/lyn-vault.desktop"
+cp "$SRC/desktop/linux/lynvault-mime.xml" "$STAGE/usr/share/mime/packages/lynvault.xml"
 
 # 图标
-cp "$SRC/src-tauri/icons/32x32.png"       "$STAGE/usr/share/icons/hicolor/32x32/apps/lyn-vault.png"
-cp "$SRC/src-tauri/icons/128x128.png"     "$STAGE/usr/share/icons/hicolor/128x128/apps/lyn-vault.png"
-cp "$SRC/src-tauri/icons/128x128@2x.png"  "$STAGE/usr/share/icons/hicolor/256x256@2/apps/lyn-vault.png"
-cp "$SRC/src-tauri/icons/32x32.png"       "$STAGE/usr/share/icons/hicolor/32x32/mimetypes/application-x-lynvault-vault.png"
-cp "$SRC/src-tauri/icons/128x128.png"     "$STAGE/usr/share/icons/hicolor/128x128/mimetypes/application-x-lynvault-vault.png"
+cp "$SRC/desktop/icons/32x32.png"       "$STAGE/usr/share/icons/hicolor/32x32/apps/lyn-vault.png"
+cp "$SRC/desktop/icons/128x128.png"     "$STAGE/usr/share/icons/hicolor/128x128/apps/lyn-vault.png"
+cp "$SRC/desktop/icons/128x128@2x.png"  "$STAGE/usr/share/icons/hicolor/256x256@2/apps/lyn-vault.png"
+cp "$SRC/desktop/icons/32x32.png"       "$STAGE/usr/share/icons/hicolor/32x32/mimetypes/application-x-lynvault-vault.png"
+cp "$SRC/desktop/icons/128x128.png"     "$STAGE/usr/share/icons/hicolor/128x128/mimetypes/application-x-lynvault-vault.png"
 
-# control（参照 2.8.2：webkit 4.1 对应 Tauri 2；pcsclite 为 YubiKey 功能依赖）
+# control（3.2.0：wry Linux 后端仍需要 webkit2gtk-4.1 + gtk3；3.2.0 起文件密钥二因子无需 pcsclite）
 INSTALLED_KB=$(du -sk "$STAGE/usr" | cut -f1)
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: lyn-vault
@@ -58,9 +59,9 @@ Architecture: amd64
 Installed-Size: $INSTALLED_KB
 Maintainer: lynvortex
 Priority: optional
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libpcsclite1
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0
 Description: LynVault - anti-forensic encrypted vault
- Anti-forensic encrypted file vault built with Tauri and Rust.
+ Anti-forensic encrypted file vault built with wry/tao and Rust.
 EOF
 
 # md5sums（dpkg-deb 惯例：相对包根的 usr/ 路径）

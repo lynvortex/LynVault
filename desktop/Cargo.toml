@@ -1,0 +1,81 @@
+[package]
+name = "LynVault"
+version = "3.2.0"
+edition = "2021"
+# cargo-deny licenses 门禁要求 manifest 显式声明（与仓库根 LICENSE 一致）
+license = "MIT"
+description = "LynVault - anti-forensic encrypted vault"
+
+# 3.2.0：Tauri 2 移除，改为 wry + tao 自封薄壳（desktop/）。
+# - 前端仍为 ui/ 下的静态 HTML/CSS/JS，经 `lynvault://` 自定义协议内嵌提供
+# - IPC 由 src/bridge.rs 的白名单 RPC 分发器承载（window.ipc.postMessage）
+# - 版本号单一来源：本文件的 version（脚本 / CI / 资源文件均由此派生）
+
+[dependencies]
+wry = "0.57"
+tao = "0.37"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vault-core = { path = "../crates/vault-core" }
+zeroize = "1"
+base64 = "0.22"
+# 预览用图片解码（png/jpeg/gif/bmp/webp/tiff）与窗口图标
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "bmp",
+    "webp",
+    "tiff",
+] }
+log = { version = "0.4", features = ["std"] }
+# 3.2.0：可选文件密钥二因子 —— 确定性派生由 src/file_key.rs 实现
+# （复用已在依赖树中的 hmac / sha2 / zeroize，不再需要 pcsc / libpcsclite）
+# 单实例令牌与对话框令牌的随机生成（OsRng）
+rand = "0.8"
+# LYCFG 配置容器 —— HMAC-SHA256 防篡改标签（DPAPI 模式在 Windows 走系统 API）
+hmac = "0.12"
+sha2 = "0.10"
+# 原生文件/目录对话框（阻塞 API 在工作线程调用，保留后端令牌流程）
+rfd = "0.15"
+# 3.1.0：备用 GUI（egui 直染，不依赖 WebView）—— 主窗口创建失败 / --gui 时的完整前端。
+# 与主界面并存于同一进程但互不依赖；egui 显式声明以便 gui 模块直接使用。
+# 3.1.1（安全门禁）：关闭默认特性中的 accesskit / web_screen_reader ——
+# 屏幕阅读器桥接会引入 accesskit → atspi/zbus/zvariant/quick-xml 与
+# accesskit_windows → paste 整条依赖链。备用界面不需要无障碍树，关闭后
+# 依赖面显著收敛；剪贴板 / 链接 / 平台后端由 eframe 自身的 egui-winit
+# 依赖特性与下面的 glow/wayland/x11 保留。
+eframe = { version = "0.29", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "wayland",
+    "x11",
+] }
+egui = "0.29"
+
+# Windows 专属依赖：系统图标读取 + .lyt 文件关联自注册 + 防截屏 + 已知目录 + 外部链接
+# 3.2.0：Tauri 移除后统一使用 windows 0.57（不再与 tauri 内部 windows 版本并存）
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Com",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Security_Cryptography",
+    "ApplicationModel_DataTransfer",
+    "Foundation",
+] }
+winreg = "0.52"
+
+# 配置临时文件的 O_NOFOLLOW 加固打开（Unix 侧）
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

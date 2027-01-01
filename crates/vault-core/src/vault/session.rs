@@ -216,8 +216,8 @@ impl Vault {
         // 不再绑定主密码 —— 旧实现导致错误密码无法递增计数（锁定永不生效）且诱饵分区无法打开。
         let lock_state = LockState::new();
         // 3.0.0（M-2）：新建柜即生成随机挑战盐
-        let mut yk_salt = [0u8; 32];
-        OsRng.fill_bytes(&mut yk_salt);
+        let mut file_key_salt = [0u8; 32];
+        OsRng.fill_bytes(&mut file_key_salt);
         write_header_to_file(
             &mut file,
             VERSION_V6,
@@ -225,7 +225,7 @@ impl Vault {
             &vault_salt,
             std::slice::from_ref(&partition),
             &keys.sign_key,
-            &yk_salt,
+            &file_key_salt,
         )?;
 
         // ── P2-20：直接建立会话（不再二次认证） ──
@@ -413,8 +413,8 @@ impl Vault {
             audit_count: 0,
         };
         let lock_state = LockState::new();
-        let mut yk_salt = [0u8; 32];
-        OsRng.fill_bytes(&mut yk_salt);
+        let mut file_key_salt = [0u8; 32];
+        OsRng.fill_bytes(&mut file_key_salt);
         write_header_to_file(
             &mut file,
             version,
@@ -422,7 +422,7 @@ impl Vault {
             &vault_salt,
             std::slice::from_ref(&partition),
             &keys.sign_key,
-            &yk_salt,
+            &file_key_salt,
         )?;
 
         let mut audit = AuditLog::new(keys.auth_key);
@@ -452,7 +452,7 @@ impl Vault {
 
     // ═══════════════ 打开认证 ═══════════════
 
-    /// 3.0.0：新增 `yk_response` —— 硬件密钥（YubiKey HMAC-SHA1 挑战-响应）。
+    /// 3.0.0：新增 `file_key_response` —— 文件密钥（文件密钥 HMAC-SHA1 挑战-响应）。
     /// None = 不使用（现有行为逐字节一致）；Some = 对每个条目先试「响应混合
     /// KEK」再试普通 KEK 解包，两种分区共存。v4 无包裹层，响应被忽略。
     pub fn open_and_authenticate(
@@ -460,7 +460,7 @@ impl Vault {
         path: &Path,
         password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<usize, VaultError> {
         if self.is_open() {
             return Err(VaultError::AlreadyOpen);
@@ -483,9 +483,9 @@ impl Vault {
         if &sniff[..8] != MAGIC {
             return Err(VaultError::BadMagic);
         }
-        let mut yk_challenge_salt = [0u8; 32];
-        yk_challenge_salt.copy_from_slice(&sniff[9..41]);
-        self.yk_challenge_salt = yk_challenge_salt;
+        let mut file_key_salt = [0u8; 32];
+        file_key_salt.copy_from_slice(&sniff[9..41]);
+        self.file_key_salt = file_key_salt;
         match sniff[8] {
             VERSION_V4 => self.open_and_authenticate_v4(path, file, password, key_file_data),
             // 3.0.0：v6 与 v5 头部同布局、认证/包裹 AAD 按版本字节绑定 —— 同一信封路径
@@ -495,7 +495,7 @@ impl Vault {
                 password,
                 key_file_data,
                 v,
-                yk_response,
+                file_key_response,
             ),
             v => Err(VaultError::Other(format!(
                 "不支持的保险柜格式版本 {}（文件可能来自更新版本的 LynVault，请升级软件后重试）",
@@ -769,7 +769,7 @@ impl Vault {
         password: &str,
         key_file_data: Option<&[u8]>,
         envelope_version: u8,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<usize, VaultError> {
         debug_assert!(matches!(envelope_version, VERSION_V5 | VERSION_V6));
         file.seek(SeekFrom::Start(0))?;
@@ -831,7 +831,7 @@ impl Vault {
         // candidate 的 data_key 同样用 Zeroizing：无论走哪条分支（存入会话 /
         // 篡改中止 / 多余候选），drop 时都会清零。
         let prefix = auth_tag_header_prefix(&salt, envelope_version);
-        // 匹配结果：(条目序号, 索引, 会话密钥, data_key, 是否经硬件密钥混合路径命中)
+        // 匹配结果：(条目序号, 索引, 会话密钥, data_key, 是否经文件密钥混合路径命中)
         let mut matched: Option<EnvelopeMatch> = None;
         for (idx, kek) in kek_list.iter().enumerate() {
             let p = &parsed[idx];
@@ -846,18 +846,18 @@ impl Vault {
             // `if let Some(dk) = dk_opt` 取出的是副本，原值按普通 drop 释放会残留
             // 明文 data_key（认证标签失配分支正是最该干净的场景）。
             let mut dk_opt: Option<Zeroizing<[u8; 32]>> = None;
-            let mut via_yk = false;
-            if let Some(resp) = yk_response {
+            let mut via_file_key = false;
+            if let Some(resp) = file_key_response {
                 let mixed = Zeroizing::new(mix_kek_with_response(kek, resp));
                 if let Some(dk) = unwrap_data_key(&mixed, &stored_wrapped, &wrap_aad) {
                     dk_opt = Some(Zeroizing::new(dk));
-                    via_yk = true;
+                    via_file_key = true;
                 }
             }
             if dk_opt.is_none() {
                 dk_opt = unwrap_data_key(kek, &stored_wrapped, &wrap_aad).map(Zeroizing::new);
             }
-            let mut candidate_via_yk = false;
+            let mut candidate_via_file_key = false;
             let mut candidate: Option<(KeyMaterial, Zeroizing<[u8; 32]>)> = None;
             if let Some(dk) = dk_opt {
                 // dk 是 Zeroizing：所有失败分支随 drop 自动清零，不再手工复制清零
@@ -873,7 +873,7 @@ impl Vault {
                         &p.auth_tag,
                     ) {
                         candidate = Some((keys, dk));
-                        candidate_via_yk = via_yk;
+                        candidate_via_file_key = via_file_key;
                     }
                 }
             }
@@ -890,7 +890,7 @@ impl Vault {
                         ));
                     }
                     match Self::try_authenticate_partition(&mut file, &parsed, idx, &keys) {
-                        Ok(index) => matched = Some((idx, index, keys, dk, candidate_via_yk)),
+                        Ok(index) => matched = Some((idx, index, keys, dk, candidate_via_file_key)),
                         Err(e) => {
                             // 匹配分区但头部/索引校验失败 → 视为篡改，中止并清理全部密钥
                             //（candidate 的 dk 是 Zeroizing，drop 时自动清零）
@@ -915,13 +915,13 @@ impl Vault {
                 // 防御分支：理论上至多一个条目能通过认证，多余的密钥立即清零
                 drop(dk);
             }
-            let _ = candidate_via_yk;
+            let _ = candidate_via_file_key;
         }
         for k in kek_list.iter_mut() {
             k.zeroize();
         }
 
-        if let Some((idx, index, keys, data_key, via_yk)) = matched {
+        if let Some((idx, index, keys, data_key, via_file_key)) = matched {
             // 2.8.2（M1）→ 2.8.2.1（兼容性修正）：头部签名**校验但不再硬拒**。
             // index_offset/index_length 不在 auth_tag AAD、key_wrap AAD、锁区
             // HMAC 的任何覆盖范围内 —— 验签仍执行，但签名不一致时不再拒绝打开：
@@ -951,7 +951,7 @@ impl Vault {
             self.auth_key = Some(LockedKey::new(keys.auth_key));
             self.sign_key = Some(LockedKey::new(keys.sign_key));
             self.data_key = Some(LockedKey::new(*data_key)); // Zeroizing 解包 → 装箱驻留
-            self.yubikey_wrapped = via_yk;
+            self.file_key_wrapped = via_file_key;
 
             // 3.0.0（审计锚点）：头部计数 vs 索引实际条目数 —— 尾部截断
             //（HMAC 链无法自查）或索引回滚在此显式检出。计数 0 = 无锚点
@@ -1389,7 +1389,7 @@ impl Vault {
     pub(crate) fn update_header(&mut self) -> Result<(), VaultError> {
         let path = self.path.clone().ok_or(VaultError::NotOpen)?;
         let sign_key = **self.sign_key.as_ref().ok_or(VaultError::NotOpen)?;
-        let yk_salt = self.yk_challenge_salt;
+        let file_key_salt = self.file_key_salt;
         let file = self.file.as_mut().ok_or(VaultError::NotOpen)?;
         write_header_journaled(
             file,
@@ -1399,7 +1399,7 @@ impl Vault {
             &self.salt,
             &self.partitions,
             &sign_key,
-            &yk_salt,
+            &file_key_salt,
         )
     }
 
@@ -1411,7 +1411,7 @@ impl Vault {
     ) -> Result<(), VaultError> {
         let path = self.path.clone().ok_or(VaultError::NotOpen)?;
         let sign_key = **self.sign_key.as_ref().ok_or(VaultError::NotOpen)?;
-        let yk_salt = self.yk_challenge_salt;
+        let file_key_salt = self.file_key_salt;
         let file = self.file.as_mut().ok_or(VaultError::NotOpen)?;
         write_header_journaled(
             file,
@@ -1421,7 +1421,7 @@ impl Vault {
             &self.salt,
             partitions,
             &sign_key,
-            &yk_salt,
+            &file_key_salt,
         )
     }
 

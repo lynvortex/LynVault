@@ -8,7 +8,7 @@
 //! - session    创建 / 打开认证 / 索引缓存 / 头部更新
 //! - partition  伪装分区增删
 //! - duress     胁迫密码（标记 / 触发覆写 / 演练）
-//! - yubikey    可选硬件密钥二因子（启用 / 解除，零格式变更）
+//! - file_key    可选文件密钥二因子（启用 / 解除，零格式变更）
 //! - ops_import 导入与内容写入
 //! - ops_extract 提取与读取
 //! - ops_delete 安全删除与自动整理触发
@@ -16,6 +16,7 @@
 // 3.0.1：pub(crate) —— Index::validate 需要读取 CHUNK_SIZE_V6 上限
 pub(crate) mod consts;
 mod duress;
+mod file_key;
 pub(crate) mod fs_util;
 mod header;
 mod locked_key;
@@ -25,11 +26,10 @@ mod ops_extract;
 mod ops_import;
 mod partition;
 mod session;
-mod yubikey;
 
 pub use consts::VAULT_MAGIC;
 pub use fs_util::is_vault_file;
-pub use header::{read_lock_info, read_vault_salt, read_vault_yk_salt, LockInfo};
+pub use header::{read_lock_info, read_vault_file_key_salt, read_vault_salt, LockInfo};
 pub use maintenance::{IntegrityIssue, SearchHit};
 
 use std::fs::File;
@@ -80,17 +80,17 @@ pub struct Vault {
     /// 避免旧实现 close() 无条件全量重写索引 + 7-pass 擦旧索引的开销）。
     pub(crate) audit_dirty: bool,
 
-    /// 3.0.0（可选硬件密钥二因子）：当前分区是否以「响应混合 KEK」包裹。
+    /// 3.0.0（可选文件密钥二因子）：当前分区是否以「响应混合 KEK」包裹。
     /// 打开时由实际匹配的解包路径判定（混合路径命中 = true）；change_password
     /// 据此保留二因子状态。零格式变更设计 —— 头部条目结构不变，见 crypto.rs
     /// 的 mix_kek_with_response 文档。
-    pub(crate) yubikey_wrapped: bool,
+    pub(crate) file_key_wrapped: bool,
 
-    /// 3.0.0（M-2）：硬件密钥挑战盐（头部保留区 9..41 的会话副本）。
+    /// 3.0.0（M-2）：文件密钥挑战盐（头部保留区 9..41 的会话副本）。
     /// 3.0.1（F19 修复）：打开时从头部读入后**终生不变** —— 开柜轮换会使
     /// data_key 的旧响应包裹永久不可解（二因子保险柜砖死）。盐只在 create
     /// 时随机生成；v4 会话与 Default 全 0 = 存量兼容形态。
-    pub(crate) yk_challenge_salt: [u8; 32],
+    pub(crate) file_key_salt: [u8; 32],
 }
 
 #[derive(Debug, Clone, Zeroize)]
@@ -151,10 +151,10 @@ impl Vault {
         &mut self,
         password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         use duress::VerifyPartitionPassword;
-        self.verify_current_partition_password(password, key_file_data, yk_response)
+        self.verify_current_partition_password(password, key_file_data, file_key_response)
     }
 
     /// 追加一条审计日志。如果审计日志未初始化则什么都不做。
@@ -203,8 +203,8 @@ impl Vault {
         self.active_partition = None;
         self.audit = None;
         self.audit_dirty = false;
-        self.yubikey_wrapped = false;
-        self.yk_challenge_salt = [0u8; 32];
+        self.file_key_wrapped = false;
+        self.file_key_salt = [0u8; 32];
     }
 
     /// 3.0.0（L-2 审计修复）：放弃会话 —— 打开成功路径的后置步骤

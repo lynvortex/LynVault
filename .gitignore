@@ -2,18 +2,12 @@
 target/
 **/*.rs.bk
 
-# Tauri 构建产物
-src-tauri/target/
-
 # OS / 编辑器
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
 *.swp
-
-# Tauri 2 构建生成物（capabilities schema 快照）
-src-tauri/gen/
 
 # 打包产物 / 临时文件
 *.zip

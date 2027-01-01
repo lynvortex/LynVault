@@ -10,6 +10,46 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use zeroize::Zeroize;
 
+/// 3.1.1（LV-03）：擦除前拒绝多硬链接。O_NOFOLLOW 只能阻止
+/// 符号链接，不能阻止路径被替换成受害者文件的硬链接。
+fn ensure_single_file_link(file: &File) -> io::Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "擦除目标不是普通文件",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "擦除目标存在多个硬链接，已拒绝覆写",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let ok =
+            unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle() as isize), &mut info) };
+        if ok.is_err() || info.nNumberOfLinks != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "无法确认擦除目标只有一个硬链接，已拒绝覆写",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// DoD 7-pass 擦除模式枚举（替代原 Box<dyn Fn> 堆分配）
 enum Pass {
     AllOnes,
@@ -135,35 +175,27 @@ pub fn dod_erase(path: &Path, progress_callback: Option<&dyn Fn(usize)>) -> io::
             "拒绝删除符号链接，跳过",
         ));
     }
-    let length = meta.len();
-
-    if length == 0 {
-        return fs::remove_file(path);
-    }
 
     // 打开文件（Unix: O_NOFOLLOW, Windows: FILE_FLAG_OPEN_REPARSE_POINT）
     #[cfg(unix)]
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .truncate(false)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
     #[cfg(windows)]
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .truncate(false)
         .custom_flags(0x00200000) // FILE_FLAG_OPEN_REPARSE_POINT
         .open(path)?;
     #[cfg(not(any(unix, windows)))]
-    let mut file = OpenOptions::new().write(true).truncate(false).open(path)?;
+    let file = OpenOptions::new().write(true).truncate(false).open(path)?;
 
-    // 复用统一的 7-pass 覆写逻辑（C7 修复）；
-    // 2.8.2：进度随每个 pass 完成真实上报（旧实现在全部写完后连发 7 次）
-    dod_overwrite_range_progress(&mut file, 0, length, progress_callback)?;
-
-    drop(file);
-    fs::remove_file(path)?;
-    Ok(())
+    // 3.1.1（LV-03）：检查、打开和链接数验证全部锚定同一句柄。
+    // 路径在打开后被替换也只会影响最后的 unlink，不会覆写新目标。
+    ensure_single_file_link(&file)?;
+    dod_erase_handle(file, path, progress_callback)
 }
 
 /// 2.5.1 新增：基于调用方**预打开句柄**做 DoD 7-pass 擦除并删除文件。
@@ -186,6 +218,7 @@ pub fn dod_erase_handle(
     path: &Path,
     progress_callback: Option<&dyn Fn(usize)>,
 ) -> io::Result<()> {
+    ensure_single_file_link(&file)?;
     let length = file.metadata()?.len();
     let mut file = file;
     if length > 0 {
@@ -294,6 +327,20 @@ mod tests {
         // 7-pass 的最后一轮是随机数据 —— 结果不应仍是全零
         assert!(buf.iter().any(|&b| b != 0), "7-pass 覆写后不应仍是全零");
         drop(f);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn erase_rejects_hardlinks_without_touching_shared_content() {
+        let (p, f) = temp_file("hardlink", 64);
+        drop(f);
+        let alias = p.with_extension("alias");
+        fs::hard_link(&p, &alias).expect("创建测试硬链接");
+        assert!(dod_erase(&alias, None).is_err());
+        assert_eq!(fs::metadata(&p).unwrap().len(), 64);
+        assert_eq!(fs::metadata(&alias).unwrap().len(), 64);
+        let _ = fs::remove_file(&alias);
         let _ = fs::remove_file(&p);
     }
 

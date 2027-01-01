@@ -3,8 +3,15 @@ resolver = "2"
 
 members = [
     "crates/vault-core",
-    "src-tauri",
+    "desktop",
 ]
+
+# 3.1.1（LV-06）：wry / tao 在 Linux 侧仍拉 gtk-rs 0.18（glib 0.18.5），
+# 尚无 glib >= 0.20 的兼容升级。仅回移植 GHSA-wrw7-89jp-8q8g 的上游修复
+# （0.20.0 variant_iter.rs：可变指针 + &mut 输出参数），不引入大规模 UI 升级。
+# 3.2.0：Tauri 移除后该补丁链仍经 wry → gtk/webkit2gtk 保留。
+[patch.crates-io]
+glib = { path = "vendor/glib" }
 
 # wry uses the crates.io release required by Tauri 1.
 # The former local vendor/wry patch was not included in this repository.

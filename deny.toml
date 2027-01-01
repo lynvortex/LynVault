@@ -12,9 +12,13 @@ yanked = "deny"
 # 旧版 cargo-deny 直接反序列化失败（TOML parse error: invalid type: map,
 # expected a string），字符串形式则新旧版本通用。
 ignore = [
+  # RUSTSEC-2024-0429（glib VariantStrIter UB）：workspace 已通过
+  # [patch.crates-io] 使用 vendor/glib，逐行回移植 0.20.0 的 &mut 输出
+  # 参数修复。公告数据库仍按上游版本号 0.18.5 报告，故在此说明后放行。
+  "RUSTSEC-2024-0429",
   # RUSTSEC-2024-0370（proc-macro-error 失维护）：无可用升级，仅经
-  # glib-macros → gtk 传入（Tauri 2 的 Linux/GTK 构建专属依赖链），
-  # Windows 发布产物不受影响；待 gtk-rs/tauri 上游换用替代宏库后移除。
+  # glib-macros → gtk 传入（wry 的 Linux/GTK 构建专属依赖链），
+  # Windows 发布产物不受影响；待 gtk-rs 上游换用替代宏库后移除。
   "RUSTSEC-2024-0370",
   # RUSTSEC-2026-0192（ttf-parser 上游弃维护）：egui/epaint 的字体解析链路
   #（ab_glyph → owned_ttf_parser → ttf-parser）尚无替代版本；仅解析内置字体
@@ -23,8 +27,8 @@ ignore = [
   "RUSTSEC-2026-0192",
   # RUSTSEC-2026-0370 / 0371 / 0372（zvariant / zbus_names / zvariant_derive
   # 已并入 zbus 6，不再作为独立 crate 维护）：经 rfd（Linux 文件对话框，
-  # ashpd）与 tauri-plugin-opener 的 zbus 5 依赖链传入，属 Linux D-Bus
-  # 客户端；Windows 发布产物不包含这条链路。上游升级 zbus 6 后移除。
+  # ashpd）的 zbus 5 依赖链传入，属 Linux D-Bus 客户端；Windows 发布产物
+  # 不包含这条链路（Tauri opener 链路已随 3.2.0 移除）。上游升级 zbus 6 后移除。
   "RUSTSEC-2026-0370",
   "RUSTSEC-2026-0371",
   "RUSTSEC-2026-0372",

@@ -61,11 +61,11 @@ impl Vault {
         &mut self,
         confirm_password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         let active = self.active_partition.ok_or(VaultError::NotOpen)?;
         let alias = self.partitions[active].alias.clone();
-        self.set_duress_mark_on(&alias, confirm_password, key_file_data, yk_response)
+        self.set_duress_mark_on(&alias, confirm_password, key_file_data, file_key_response)
     }
 
     /// 解除当前分区的胁迫标记（同样要求密码验证，防止恶意解除）。
@@ -73,25 +73,25 @@ impl Vault {
         &mut self,
         confirm_password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         let active = self.active_partition.ok_or(VaultError::NotOpen)?;
         let alias = self.partitions[active].alias.clone();
-        self.clear_duress_mark_on(&alias, confirm_password, key_file_data, yk_response)
+        self.clear_duress_mark_on(&alias, confirm_password, key_file_data, file_key_response)
     }
 
     /// 3.0.0（UX 重构）：在**当前会话**中把任意分区（含新建的）标记/解除
     /// 胁迫分区 —— 无需先打开该分区。标记仍写入**目标分区自己的加密索引**
     ///（不可观测性不变）：后端用目标分区口令解包其 data_key → 解密其索引 →
     /// 改标志 → 重加密追加落盘 → 更新头部条目定位与审计锚点。
-    /// 验证 = 目标分区口令（yk_response 参与二因子分区的双路径验证）；
+    /// 验证 = 目标分区口令（file_key_response 参与二因子分区的双路径验证）；
     /// **不写审计**（胁迫分区承诺）。
     fn duress_mark_on(
         &mut self,
         target_alias: &str,
         target_password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
         mark: bool,
     ) -> Result<(), VaultError> {
         if !self.is_open() {
@@ -130,7 +130,7 @@ impl Vault {
         let wrap_aad = key_wrap_aad(&prefix, &alias_field, &target.salt);
         let stored = target.wrapped_key.unwrap_or([0u8; WRAPPED_KEY_SIZE]);
         let mut dk_opt: Option<Zeroizing<[u8; 32]>> = None;
-        if let Some(resp) = yk_response {
+        if let Some(resp) = file_key_response {
             let mixed = Zeroizing::new(mix_kek_with_response(&kek, resp));
             dk_opt = unwrap_data_key(&mixed, &stored, &wrap_aad).map(Zeroizing::new);
         }
@@ -138,7 +138,7 @@ impl Vault {
             dk_opt = unwrap_data_key(&kek, &stored, &wrap_aad).map(Zeroizing::new);
         }
         drop(kek);
-        let dk = dk_opt.ok_or(VaultError::Other("目标分区密码（或硬件密钥）不正确".into()))?;
+        let dk = dk_opt.ok_or(VaultError::Other("目标分区密码（或文件密钥）不正确".into()))?;
         let target_keys = expand_keys(&dk)?;
 
         // 2. 解密目标分区的索引（新开只读句柄，不干扰会话句柄游标）
@@ -194,13 +194,13 @@ impl Vault {
         target_alias: &str,
         target_password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         self.duress_mark_on(
             target_alias,
             target_password,
             key_file_data,
-            yk_response,
+            file_key_response,
             true,
         )
     }
@@ -211,13 +211,13 @@ impl Vault {
         target_alias: &str,
         target_password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         self.duress_mark_on(
             target_alias,
             target_password,
             key_file_data,
-            yk_response,
+            file_key_response,
             false,
         )
     }
@@ -384,7 +384,7 @@ impl Vault {
         &mut self,
         duress_password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<usize, VaultError> {
         let path = self.path.clone().ok_or(VaultError::NotOpen)?;
         // UX 重构：演练可从任意会话发起 —— 不再前置检查「当前分区已标记」。
@@ -440,22 +440,30 @@ impl Vault {
 
         let result = (|| -> Result<usize, VaultError> {
             let mut v = Vault::default();
-            v.open_and_authenticate(&copy_path, duress_password, key_file_data, yk_response)
-                .map_err(|e| {
-                    VaultError::Other(format!(
-                        "演练失败：胁迫密码未能打开副本（{}）—— 请确认密码",
-                        e
-                    ))
-                })?;
+            v.open_and_authenticate(
+                &copy_path,
+                duress_password,
+                key_file_data,
+                file_key_response,
+            )
+            .map_err(|e| {
+                VaultError::Other(format!(
+                    "演练失败：胁迫密码未能打开副本（{}）—— 请确认密码",
+                    e
+                ))
+            })?;
             // 触发在 open 内完成（副本上其他分区条目已被随机覆写）。
             // 过滤发生在「解析头部」时 —— 因此**重开副本**验证：
             // 随机化条目经 is_plausible_alias 过滤后，只应剩胁迫分区自身。
             v.close();
             let mut v2 = Vault::default();
-            v2.open_and_authenticate(&copy_path, duress_password, key_file_data, yk_response)
-                .map_err(|e| {
-                    VaultError::Other(format!("演练失败：触发后胁迫分区应仍可开（{}）", e))
-                })?;
+            v2.open_and_authenticate(
+                &copy_path,
+                duress_password,
+                key_file_data,
+                file_key_response,
+            )
+            .map_err(|e| VaultError::Other(format!("演练失败：触发后胁迫分区应仍可开（{}）", e)))?;
             let surviving_real = v2.get_partitions().len();
             v2.close();
             Ok(surviving_real)
@@ -518,7 +526,7 @@ pub(crate) trait VerifyPartitionPassword {
         &mut self,
         password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError>;
 }
 
@@ -527,7 +535,7 @@ impl VerifyPartitionPassword for Vault {
         &mut self,
         password: &str,
         key_file_data: Option<&[u8]>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         use subtle::ConstantTimeEq;
         match self.format_version {
@@ -535,7 +543,7 @@ impl VerifyPartitionPassword for Vault {
                 // 3.0.1（F30 修复）：v4 会话密钥按**活跃分区条目自身的盐**派生
                 //（打开路径逐条目 derive_keys(password, key_file_data, &p.salt)）
                 // —— 旧实现用保险柜盐派生，比较永远不可能成立（fail-closed 的
-                // 功能性 bug，当前仅 yubikey 重包裹路径拒绝 v4 才未暴露）。
+                // 功能性 bug，当前仅文件密钥重包裹路径拒绝 v4 才未暴露）。
                 let active = self.active_partition.ok_or(VaultError::NotOpen)?;
                 let salt = self.partitions[active].salt;
                 let keys = derive_keys(password, key_file_data, &salt)?;
@@ -561,7 +569,7 @@ impl VerifyPartitionPassword for Vault {
                 // 3.0.0：双路径验证 —— 提供响应时先试「混合 KEK」（二因子分区）
                 // 再试普通 KEK（普通分区），与会话状态比对
                 let mut unwrapped: Option<[u8; 32]> = None;
-                if let Some(resp) = yk_response {
+                if let Some(resp) = file_key_response {
                     let mixed = Zeroizing::new(mix_kek_with_response(&kek, resp));
                     unwrapped = unwrap_data_key(&mixed, &stored, &aad);
                 }

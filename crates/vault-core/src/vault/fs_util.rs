@@ -168,6 +168,7 @@ pub(crate) fn open_vault_create_new(path: &Path) -> std::io::Result<File> {
 ///   同一文件的读写打开都得到 sharing violation。语义强于 Unix 的建议性
 ///   flock。3.0.1（F17 复核）：审计提出的「Windows 跨进程互斥为空」不成立
 ///   —— 共享模式本身即独占保证，无需边车锁文件。
+///
 /// 返回 `Err` 表示文件已被其他实例独占占用。
 #[cfg(unix)]
 pub(crate) fn lock_vault_exclusive(file: &File) -> std::io::Result<()> {

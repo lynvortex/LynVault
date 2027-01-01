@@ -479,34 +479,35 @@ pub fn chunk_aad(frozen_vpath: &str, chunk_index: u64, chunk_count: u64) -> Vec<
     aad
 }
 
-// ─────────────── 3.0.0（可选硬件密钥二因子）───────────────
+// ─────────────── 3.2.0（可选文件密钥二因子）───────────────
 //
 // 设计（零格式变更）：
-// - 挑战不落盘 —— 从公开的保险柜盐 HKDF 派生（[`derive_yubikey_challenge`]），
-//   安全性完全落在「响应只有物理钥匙能算」（HMAC-SHA1 密钥存于 YubiKey 内部）；
+// - 挑战不落盘 —— 从头部公开的挑战盐 HKDF 派生（[`derive_file_key_challenge`]），
+//   安全性落在「20 字节响应只能由用户指定的文件内容 + 该挑战盐确定性算出」；
 // - 响应不落盘 —— 启用二因子的分区，其 data_key 的包裹密钥在 KEK 之上再与
 //   响应混合（[`mix_kek_with_response`]，HKDF 域分离），即「双重包裹」的
 //   等效形态，头部条目结构不变；
 // - 打开时对每个条目先试「混合 KEK」（若提供了响应）再试「普通 KEK」——
 //   两次 GCM 解包开销可忽略，普通分区与二因子分区共存，无需任何标志位。
 
-/// 派生 YubiKey 挑战（64 字节 —— YubiKey HMAC-SHA1 挑战-响应的最大挑战长度）。
-/// 挑战由公开的保险柜盐确定派生：同一保险柜每次开柜挑战一致，响应由钥匙计算。
-pub fn derive_yubikey_challenge(vault_salt: &[u8; 32]) -> [u8; 64] {
+/// 派生文件密钥挑战（64 字节，HKDF-SHA256）。
+/// 挑战由头部公开的挑战盐确定派生：同一保险柜每次开柜挑战一致，
+/// 响应由桌面层按「用户指定文件内容 + 本挑战」确定性计算。
+pub fn derive_file_key_challenge(vault_salt: &[u8; 32]) -> [u8; 64] {
     let hkdf = Hkdf::<Sha256>::new(None, vault_salt);
     let mut challenge = [0u8; 64];
-    hkdf.expand(b"lynvault-yubikey-challenge-v1", &mut challenge)
+    hkdf.expand(b"lynvault-file-key-challenge-v1", &mut challenge)
         .expect("HKDF expand 64 字节恒在合法范围");
     challenge
 }
 
-/// 把 YubiKey 响应（20 字节 HMAC-SHA1）混合进 KEK —— 启用二因子的分区
+/// 把文件密钥响应（20 字节）混合进 KEK —— 启用二因子的分区
 /// 用混合后的 KEK 包裹 data_key。域分离确保与普通 KEK 派生不可混淆。
 pub fn mix_kek_with_response(kek: &[u8; 32], response: &[u8; 20]) -> [u8; 32] {
     let hkdf = Hkdf::<Sha512>::new(None, kek);
     // 响应拼入 info 域（域分隔 || 响应），与普通 KEK 扩展不可混淆
-    let mut info = Vec::with_capacity(23 + 20);
-    info.extend_from_slice(b"lynvault-yk-kek-mix-v1");
+    let mut info = Vec::with_capacity(28 + 20);
+    info.extend_from_slice(b"lynvault-file-key-kek-mix-v1");
     info.extend_from_slice(response);
     let mut mixed = [0u8; 32];
     hkdf.expand(&info, &mut mixed)

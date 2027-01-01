@@ -1,0 +1,741 @@
+// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod assets;
+mod bridge;
+// 2.8.0：剪贴板保护 —— 模块本身跨平台（start/stop 在非 Windows 为空实现）
+mod clipboard_guard;
+mod commands;
+// 3.2.0：持久化配置的 LYCFG 容器（加密 + 防伪造），settings / single_instance 共用
+mod config_codec;
+#[cfg(windows)]
+mod file_assoc;
+// 3.1.0：备用 GUI（egui 直染，不依赖 WebView）—— --gui 显式启用，
+// 主窗口创建全部降级重试失败后自动切换（见 main 的 created 分支）
+mod gui;
+mod image_safety;
+// 3.2.0：平台能力薄层（防截屏 / MessageBox / ShellExecuteW / 已知目录）
+mod platform;
+mod settings;
+mod single_instance;
+// 3.2.0：可选文件密钥二因子 —— 由用户指定文件确定性派生 20 字节响应
+mod file_key;
+#[cfg(windows)]
+mod system_events;
+
+use std::borrow::Cow;
+use std::fs::OpenOptions;
+use std::sync::Arc;
+
+use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+use tao::window::{Window, WindowBuilder};
+use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use wry::{WebContext, WebView, WebViewBuilder};
+
+/// 窗口标题版本号 —— 从 Cargo.toml 派生（单一来源）
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 日志文件体积上限（1 MB）
+const LOG_FILE_MAX: u64 = 1024 * 1024;
+
+struct FileLogger {
+    path: std::path::PathBuf,
+    /// 2.6.1：轮转需要覆写文件头部，因此必须去掉 O_APPEND ——
+    /// 旧实现依赖 append 模式提供的原子追加语义，现在改为自行串行化。
+    lock: std::sync::Mutex<()>,
+}
+
+impl log::Log for FileLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let line = format!(
+            "[{}] {:5} {}\n",
+            utc_timestamp(),
+            record.level(),
+            record.args()
+        );
+        #[cfg(debug_assertions)]
+        eprint!("[LynVault] {}", line);
+        let _guard = self.lock.lock();
+
+        // 2.8.2（M5）：每次写入都以 FILE_FLAG_OPEN_REPARSE_POINT 打开
+        //（符号链接不跟随），并用句柄元数据校验「非重解析点 + 硬链接数 1」
+        // —— 校验失败放弃本次写入（防硬链接注入 / 轮转覆写用户文件）。
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.path)
+            {
+                // 硬链接数须为 1（std 的 number_of_links 在 stable 不可用，
+                // 走 GetFileInformationByHandle）；重解析点拒绝
+                use std::os::windows::fs::MetadataExt;
+                use std::os::windows::io::AsRawHandle;
+                use windows::Win32::Foundation::HANDLE;
+                use windows::Win32::Storage::FileSystem::{
+                    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                };
+                let mut info = BY_HANDLE_FILE_INFORMATION::default();
+                let links_ok = unsafe {
+                    GetFileInformationByHandle(HANDLE(f.as_raw_handle() as isize), &mut info)
+                }
+                .map(|_| info.nNumberOfLinks == 1)
+                .unwrap_or(false);
+                let attrs = f.metadata().map(|m| m.file_attributes()).unwrap_or(0xFFFF);
+                if !links_ok || attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return; // 目标被做了手脚：宁可不写日志也不注入/覆写他人文件
+                }
+                rotate_and_write(&mut f, &line);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            // 3.1.1（LV-04）：与 Windows 同一水位，拒绝符号链接和
+            // 多硬链接；否则日志轮转会把链接目标写零并截断。
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(&self.path)
+            {
+                let safe = f
+                    .metadata()
+                    .map(|m| m.is_file() && m.nlink() == 1)
+                    .unwrap_or(false);
+                if safe {
+                    rotate_and_write(&mut f, &line);
+                }
+            }
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// 2.6.1 安全轮转：先整体覆写再截断（从 FileLogger::log 抽出）。
+#[cfg(windows)]
+fn rotate_and_write(f: &mut std::fs::File, line: &str) {
+    rotate_and_write_inner(f, line)
+}
+
+#[cfg(not(windows))]
+fn rotate_and_write(f: &mut std::fs::File, line: &str) {
+    rotate_and_write_inner(f, line)
+}
+
+fn rotate_and_write_inner(f: &mut std::fs::File, line: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    // 2.6.1 安全轮转：先整体覆写再截断。
+    // 旧实现直接 set_len(0)，只是把旧内容标记为可复用，磁盘上仍可恢复 ——
+    // 对一个把「擦除」当卖点的产品，这种残留不能留。
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > LOG_FILE_MAX {
+        let zeros = [0u8; 8192];
+        if f.seek(SeekFrom::Start(0)).is_ok() {
+            let mut left = len;
+            while left > 0 {
+                let n = std::cmp::min(left, zeros.len() as u64) as usize;
+                if f.write_all(&zeros[..n]).is_err() {
+                    break;
+                }
+                left -= n as u64;
+            }
+            let _ = f.sync_all();
+        }
+        let _ = f.set_len(0);
+    }
+    if f.seek(SeekFrom::End(0)).is_ok() {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 2.8.2（M5）：日志目录候选 —— 优先 `%LOCALAPPDATA%\LynVault\logs`，
+/// 不可用回退 `%TEMP%\LynVault\logs`（不再直接落在公开可预测的
+/// `%TEMP%\LynVault.log`）。
+#[cfg(windows)]
+fn secure_log_dir(dir: &std::path::Path) -> bool {
+    std::fs::create_dir_all(dir).is_ok()
+}
+
+#[cfg(not(windows))]
+fn secure_log_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        return false;
+    }
+    if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+        return false;
+    }
+    std::fs::metadata(dir)
+        .map(|m| m.mode() & 0o077 == 0)
+        .unwrap_or(false)
+}
+
+fn log_file_candidates() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(std::path::PathBuf::from(base).join("LynVault").join("logs"));
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(base) = std::env::var_os("XDG_STATE_HOME") {
+            dirs.push(std::path::PathBuf::from(base).join("LynVault").join("logs"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join(".local/state/LynVault/logs"));
+        }
+    }
+    // 仅当用户目录不可用时才回退；secure_log_dir 会要求目录归当前
+    // 用户所有且权限为 0700，日志打开还会单独拒绝链接。
+    dirs.push(std::env::temp_dir().join("LynVault").join("logs"));
+    dirs.into_iter()
+        .filter(|dir| secure_log_dir(dir))
+        .map(|dir| dir.join("LynVault.log"))
+        .collect()
+}
+
+fn init_logging() {
+    let path = log_file_candidates()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| std::env::temp_dir().join("LynVault.log"));
+    let _ = log::set_boxed_logger(Box::new(FileLogger {
+        path,
+        lock: std::sync::Mutex::new(()),
+    }));
+    log::set_max_level(log::LevelFilter::Warn);
+}
+
+/// epoch 秒 → UTC 时间戳（手写 civil-from-days，避免引入 chrono）
+fn utc_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant 的 days→(y,m,d) 算法（公历，UTC）
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// WebView2 数据目录候选列表（按优先级）：
+/// 不再直接用 %LOCALAPPDATA%\<bundle identifier>（该目录被残留进程持有句柄 /
+/// 处于删除挂起态时无法恢复），改为 %LOCALAPPDATA%\LynVault\WebView2Data；
+/// 不可用时回退临时目录。两个目录都创建失败时返回空表（使用系统默认位置）。
+fn webview2_data_dir_candidates() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(base)
+            .join("LynVault")
+            .join("WebView2Data");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            dirs.push(dir);
+        }
+    }
+    let fallback = std::env::temp_dir().join("LynVault").join("WebView2Data");
+    if std::fs::create_dir_all(&fallback).is_ok() && !dirs.contains(&fallback) {
+        dirs.push(fallback);
+    }
+    dirs
+}
+
+/// 2.8.2：空闲自动锁定的后端兜底（仅 Windows）。
+///
+/// 前端的空闲锁定依赖 JS setTimeout —— WebView2 后台计时器节流（最小化窗口
+/// 的 intensive throttling 下定时器可被拖延数分钟）或渲染进程挂起/崩溃期间，
+/// 保险柜保持解锁。本线程每 5 秒检查一次**系统级**空闲时间
+///（GetLastInputInfo：任何键鼠输入都会重置），超过设置的 autolock_minutes 且
+/// 保险柜处于打开状态时，执行与锁屏相同的关闭流程（system_lock_vault）。
+///
+/// 3.2.0：不再持有 AppHandle —— 只持有共享 AppState 与 bridge 事件队列。
+#[cfg(windows)]
+fn idle_lock_watchdog(state: Arc<commands::AppState>) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if !state.vault_open() {
+            continue;
+        }
+        let minutes = settings::load_active()
+            .map(|(_, s)| s.autolock_minutes)
+            .unwrap_or(2);
+        if minutes == 0 {
+            continue; // 用户显式禁用自动锁定
+        }
+        let idle_ms = last_input_idle_ms();
+        if idle_ms >= minutes as u64 * 60 * 1000 {
+            // 与锁屏同一关闭流程：关柜 + 停剪贴板保护 + 通知前端回启动弹窗
+            let _ = commands::system_lock_vault(&state);
+        }
+    }
+}
+
+/// 系统级空闲毫秒数（距最后一次键鼠输入）
+/// 3.0.0（L-5 审计修复）：GetTickCount → GetTickCount64 —— 32 位 tick 在系统
+/// 连续运行 49.7 天后回绕，回绕点附近 `saturating_sub` 会算出接近 u32::MAX 的
+/// 假空闲时长，触发用户正在使用时的误关柜（每 49.7 天一次、持续约 2 分钟窗口）。
+/// GetTickCount64 的 64 位时基在实用时间内不回绕；dwTime（32 位）与 64 位
+/// 现值的差按 u32 回绕语义正确折算。
+#[cfg(windows)]
+fn last_input_idle_ms() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    unsafe {
+        let mut info = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut info).as_bool() {
+            // dwTime 是 32 位时基：先取模对齐到同一回绕窗口再作差（u32 减法
+            // 的回绕语义天然正确，结果落在 0..2^32 毫秒 ≈ 49.7 天内 ——
+            // 真实空闲不可能超过它，误判方向只会是「已回绕的新输入」→ 0 附近）
+            let now32 = (GetTickCount64() & 0xFFFF_FFFF) as u32;
+            now32.wrapping_sub(info.dwTime) as u64
+        } else {
+            0 // 查询失败不触发锁定（前端定时器仍在）
+        }
+    }
+}
+
+/// 应用图标（与 exe 内嵌资源同一张 PNG）
+fn app_icon() -> Option<tao::window::Icon> {
+    let img = image::load_from_memory(include_bytes!("../icons/icon.png")).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width(), rgba.height());
+    tao::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+}
+
+/// 拖放：wry 原生回调（Windows 上替代 WebView2 默认 HTML5 拖放）。
+/// - 主进程侧记录真实拖放载荷（H2：导入命令据此逐条核验，WebView 伪造的字符串不被信任）
+/// - 通过事件队列向前端派发 enter / over / drop / leave（与 Tauri 2 DragDrop 载荷同构）
+fn handle_drag_drop(event: wry::DragDropEvent) -> bool {
+    let payload = match event {
+        wry::DragDropEvent::Enter { paths, position } => {
+            let list: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            serde_json::json!({
+                "type": "enter",
+                "paths": list,
+                "position": { "x": position.0, "y": position.1 },
+            })
+        }
+        wry::DragDropEvent::Over { position } => serde_json::json!({
+            "type": "over",
+            "position": { "x": position.0, "y": position.1 },
+        }),
+        wry::DragDropEvent::Drop { paths, position } => {
+            let list: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            // 先记录真实载荷，再派发前端事件
+            commands::record_dropped_paths(list.clone());
+            serde_json::json!({
+                "type": "drop",
+                "paths": list,
+                "position": { "x": position.0, "y": position.1 },
+            })
+        }
+        wry::DragDropEvent::Leave => serde_json::json!({ "type": "leave" }),
+        _ => return true,
+    };
+    let _ = bridge::emit("lynvault://drag-drop", payload);
+    true
+}
+
+/// 创建 wry WebView（内嵌 UI 自定义协议 + 媒体流式异步协议 + IPC）。
+fn create_webview(
+    window: &Window,
+    transparent: bool,
+    data_dir: Option<&std::path::Path>,
+    state: Arc<commands::AppState>,
+) -> Result<WebView, String> {
+    let mut web_context = WebContext::new(data_dir.map(|p| p.to_path_buf()));
+    let ipc_state = state.clone();
+    let media_state = state;
+    let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        // 自定义协议名 lynvault；Windows 下 wry 将其映射为
+        // http://lynvault.localhost/...，与 assets::navigation_allowed 一致
+        .with_url("lynvault://localhost/index.html")
+        .with_transparent(transparent)
+        .with_custom_protocol("lynvault".into(), |_id, request| {
+            assets::ui_response(&request).map(Cow::<'static, [u8]>::Owned)
+        })
+        .with_asynchronous_custom_protocol(
+            "lynvault-media".into(),
+            move |_id, request, responder| {
+                let st = media_state.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("media-stream".into())
+                    .spawn(move || {
+                        let resp = commands::media::media_stream_response(&st, &request);
+                        responder.respond(resp);
+                    });
+                if let Err(e) = spawned {
+                    log::warn!("媒体流处理线程创建失败: {}", e);
+                }
+            },
+        )
+        .with_ipc_handler(move |request: http::Request<String>| {
+            bridge::handle_ipc(ipc_state.clone(), request.into_body());
+        })
+        .with_navigation_handler(|url| assets::navigation_allowed(&url))
+        .with_drag_drop_handler(handle_drag_drop)
+        .with_devtools(cfg!(debug_assertions));
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        // 浏览器快捷键（F5 刷新 / Ctrl+P 打印等）与默认右键菜单：WebView 视为
+        // 不可信渲染层，发布版全部关闭（debug 下保留右键菜单便于排查）
+        builder
+            .with_browser_accelerator_keys(false)
+            .with_default_context_menus(cfg!(debug_assertions))
+    };
+    builder.build(window).map_err(|e| e.to_string())
+}
+
+/// 尝试创建窗口 + WebView（失败由调用方按 透明→不透明、数据目录 降级重试）
+fn create_main_window(
+    event_loop: &EventLoop<bridge::UiEvent>,
+    transparent: bool,
+    width: f64,
+    height: f64,
+    data_dir: Option<&std::path::Path>,
+    state: Arc<commands::AppState>,
+) -> Result<(Window, WebView), String> {
+    let mut builder = WindowBuilder::new()
+        .with_title(format!("LynVault {}", APP_VERSION))
+        .with_inner_size(LogicalSize::new(width, height))
+        .with_resizable(true)
+        .with_decorations(false)
+        .with_transparent(transparent)
+        .with_window_icon(app_icon());
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        // 3.0.0：必须关闭 DWM 阴影 —— Windows 对无边框窗口默认保留 1px 非客户区
+        // 描边，它不参与透明，会作为一圈白/灰线悬在圆角卡片外（实测顶边呈白线）
+        builder = builder.with_undecorated_shadow(false);
+    }
+    let window = builder.build(event_loop).map_err(|e| e.to_string())?;
+    let webview = create_webview(&window, transparent, data_dir, state)?;
+    Ok((window, webview))
+}
+
+fn center_window(window: &Window) {
+    if let Some(m) = window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+    {
+        let ms = m.size();
+        let mp = m.position();
+        let ws = window.outer_size();
+        let x = mp.x + (ms.width as i32 - ws.width as i32) / 2;
+        let y = mp.y + (ms.height as i32 - ws.height as i32) / 2;
+        window.set_outer_position(PhysicalPosition::new(x, y));
+    }
+}
+
+fn focus_main_window(window: &Window) {
+    window.set_visible(true);
+    window.set_minimized(false);
+    #[cfg(windows)]
+    {
+        // Windows 下 SetForegroundWindow 对非前台进程有限制：先短暂置顶再聚焦后
+        // 取消，避免只闪任务栏图标。
+        window.set_always_on_top(true);
+        window.set_focus();
+        window.set_always_on_top(false);
+    }
+    #[cfg(not(windows))]
+    {
+        window.set_focus();
+    }
+}
+
+/// 执行窗口动作；返回 true 表示应退出事件循环。
+fn handle_window_op(window: &Window, webview: &WebView, id: u64, op: bridge::WindowOp) -> bool {
+    use bridge::WindowOp;
+    match op {
+        WindowOp::Minimize => {
+            window.set_minimized(true);
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::Maximize => {
+            window.set_maximized(true);
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::Unmaximize => {
+            window.set_maximized(false);
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::Close => {
+            bridge::respond(id, Ok(serde_json::Value::Null));
+            let _ = webview.evaluate_script(
+                "window.__LYNV__ && window.__LYNV__.onCloseRequested && window.__LYNV__.onCloseRequested()",
+            );
+            return true;
+        }
+        WindowOp::Center => {
+            center_window(window);
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::SetSize { width, height } => {
+            window.set_inner_size(LogicalSize::new(width, height));
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::StartDragging => {
+            let _ = window.drag_window();
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::Show => {
+            window.set_visible(true);
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::Unminimize => {
+            window.set_minimized(false);
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::SetFocus => {
+            window.set_focus();
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::SetAlwaysOnTop(v) => {
+            window.set_always_on_top(v);
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        WindowOp::IsMaximized => {
+            bridge::respond(id, Ok(serde_json::json!(window.is_maximized())));
+        }
+    }
+    false
+}
+
+fn main() {
+    // 2.5.1 修复：必须在一切可能产生告警的逻辑（单实例、命令线程）之前初始化
+    init_logging();
+
+    // 2.8.2（M6）：改用 args_os —— 旧实现 std::env::args() 遇到无法转 UTF-8
+    // 的参数（如带未配对代理项的 .lyt 文件名）直接 panic。
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let launch_vault = single_instance::extract_vault_arg(argv.iter().cloned());
+    commands::set_launch_vault_arg(launch_vault.clone());
+
+    // 3.1.0：--gui 显式使用备用界面（日常可用的完整文件管理前端，非应急通道）。
+    // 直接进入 egui 界面，不启动 WebView、不参与单实例竞争
+    //（与主界面并行运行由保险柜文件的独占打开互斥兜底）。
+    if argv.iter().any(|a| a == "--gui") {
+        if let Err(e) = gui::run(launch_vault) {
+            log::error!("备用界面异常退出: {}", e);
+            platform::fatal_startup_error("LynVault 备用界面", &format!("备用界面异常退出：{}", e));
+        }
+        return;
+    }
+
+    // 单实例竞争：非首实例在此转发参数并退出（不创建窗口，无闪烁）
+    if !single_instance::acquire_or_forward(argv) {
+        return;
+    }
+
+    let event_loop: EventLoop<bridge::UiEvent> = EventLoopBuilder::with_user_event().build();
+    bridge::init_event_proxy(event_loop.create_proxy());
+
+    // 主显示器逻辑尺寸（未启用设置持久化时用于自适应窗口大小，并供
+    // enable_persistence 写入新配置时复用）
+    let monitor_logical: Option<(f64, f64)> = event_loop.primary_monitor().map(|m| {
+        let scale = m.scale_factor();
+        (
+            m.size().width as f64 / scale,
+            m.size().height as f64 / scale,
+        )
+    });
+    if let Some((mw, mh)) = monitor_logical {
+        platform::set_primary_monitor_logical(mw, mh);
+    }
+
+    // 2.8.0：窗口尺寸 / 防截屏从设置持久化读取；无持久化时按主显示器自适应
+    let (cfg_w, cfg_h, anti_screenshot) = match settings::load_active() {
+        Some((_, s)) => (s.window_width, s.window_height, s.anti_screenshot),
+        None => {
+            let (w, h) = monitor_logical
+                .map(|(mw, mh)| settings::adaptive_window_size(mw, mh))
+                .unwrap_or((1024.0, 675.0));
+            (w, h, true)
+        }
+    };
+
+    let state = Arc::new(commands::AppState::new());
+    let data_dirs = webview2_data_dir_candidates();
+    let attempts: Vec<Option<std::path::PathBuf>> = if data_dirs.is_empty() {
+        vec![None]
+    } else {
+        data_dirs.into_iter().map(Some).collect()
+    };
+
+    let mut last_err: Option<String> = None;
+    let mut created: Option<(Window, WebView)> = None;
+    'outer: for dir in &attempts {
+        for &transparent in &[true, false] {
+            match create_main_window(
+                &event_loop,
+                transparent,
+                cfg_w,
+                cfg_h,
+                dir.as_deref(),
+                state.clone(),
+            ) {
+                Ok(pair) => {
+                    created = Some(pair);
+                    break 'outer;
+                }
+                Err(e) => {
+                    log::warn!(
+                        "主窗口创建失败（transparent={}，降级重试）: {}",
+                        transparent,
+                        e
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let Some((window, webview)) = created else {
+        let err = last_err.unwrap_or_default();
+        log::error!("主窗口创建失败（含全部降级重试）: {}", err);
+        // 3.2.0：WebView2 缺失/损坏时用原生 MessageBox 给出原因与 Evergreen Runtime 安装指引
+        platform::fatal_startup_error(
+            "LynVault 启动失败",
+            &platform::webview2_missing_message(&err),
+        );
+        // 3.1.0：主界面彻底无法启动时自动切换到不依赖 WebView 的备用 GUI，
+        // 用户仍可完成开柜 / 浏览 / 导入 / 提取 / 预览 / 编辑全链路。
+        if let Err(e) = gui::run(launch_vault) {
+            log::error!("备用界面异常退出: {}", e);
+            platform::fatal_startup_error("LynVault 备用界面", &format!("备用界面异常退出：{}", e));
+        }
+        return;
+    };
+
+    // 2.8.0：按设置应用防截屏（默认开启）。HWND 从 raw-window-handle 取。
+    #[cfg(windows)]
+    {
+        match window.window_handle() {
+            Ok(h) => {
+                if let RawWindowHandle::Win32(wh) = h.as_raw() {
+                    platform::set_main_hwnd(windows::Win32::Foundation::HWND(wh.hwnd.get()));
+                }
+            }
+            Err(e) => log::warn!("无法获取主窗口 HWND: {:?}", e),
+        }
+    }
+    let applied = platform::apply_anti_screenshot(anti_screenshot);
+    if anti_screenshot && !applied {
+        log::warn!("防截屏保护未生效（系统不支持或窗口句柄异常）");
+    }
+
+    // 首实例：启动单实例监听线程（持有端口监听器直到进程退出）
+    std::thread::Builder::new()
+        .name("single-instance".into())
+        .spawn(single_instance::server_loop)
+        .map_err(|e| log::warn!("单实例监听线程启动失败: {}", e))
+        .ok();
+    // 2.8.0：启动系统事件监听（锁屏 / 睡眠 / 注销 → 自动关闭保险柜）
+    #[cfg(windows)]
+    {
+        system_events::spawn(state.clone());
+        let watchdog_state = state.clone();
+        std::thread::Builder::new()
+            .name("idle-watchdog".into())
+            .spawn(move || idle_lock_watchdog(watchdog_state))
+            .map_err(|e| log::warn!("空闲锁定看门狗线程启动失败: {}", e))
+            .ok();
+        // 2.4.1：后台注册 .lyt 用户级文件关联（best-effort，不阻塞启动）
+        std::thread::Builder::new()
+            .name("file-assoc".into())
+            .spawn(file_assoc::register_if_absent)
+            .map_err(|e| log::warn!(".lyt 文件关联注册线程启动失败: {}", e))
+            .ok();
+    }
+    let _ = &state;
+
+    // 事件循环：所有 UI / JS 交互都在此线程执行（WebView::evaluate_script
+    // 由事件循环统一派发，工作线程只投递 UiEvent）
+    event_loop.run(move |event, _event_loop_target, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(ui) => match ui {
+                bridge::UiEvent::Respond { id, result } => {
+                    let _ = webview.evaluate_script(&bridge::respond_script(id, &result));
+                }
+                bridge::UiEvent::Emit { event, payload } => {
+                    let _ = webview.evaluate_script(&bridge::emit_script(&event, &payload));
+                }
+                bridge::UiEvent::Window { id, op } => {
+                    if handle_window_op(&window, &webview, id, op) {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+                bridge::UiEvent::FocusWindow => focus_main_window(&window),
+                bridge::UiEvent::Exit => *control_flow = ControlFlow::Exit,
+            },
+            _ => {}
+        }
+    });
+}

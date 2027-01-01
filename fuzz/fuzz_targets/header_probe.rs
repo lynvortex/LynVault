@@ -10,7 +10,7 @@ fuzz_target!(|data: &[u8]| {
     if std::fs::write(&path, data).is_ok() {
         let _ = vault_core::read_lock_info(&path);
         let _ = vault_core::read_vault_salt(&path);
-        let _ = vault_core::read_vault_yk_salt(&path);
+        let _ = vault_core::read_vault_file_key_salt(&path);
         let _ = vault_core::is_vault_file(&path);
         let _ = std::fs::remove_file(&path);
     }

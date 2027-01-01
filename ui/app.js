@@ -73,8 +73,8 @@ const VAULT_OPEN_FILTERS = [
 
 const state = {
     vaultOpen: false,
-    // 3.0.1（#36 修复）：删除 state.vaultPath —— 自 3.0.0（F2）起硬件密钥
-    // 响应由后端现场挑战（挑战盐从保险柜文件读出），前端路径字段只写不读，
+    // 3.0.1（#36 修复）：删除 state.vaultPath —— 自 3.0.0（F2）起二因子
+    // 响应由后端现场派生（挑战盐从保险柜文件读出），前端路径字段只写不读，
     // 注释「挑战需要」已失实
     currentFolder: '/',
     selectedItems: [],
@@ -159,7 +159,7 @@ function toggleUI(open) {
     // 2.8.0：修改密码 / 操作记录 / 完整性体检 同为开柜后可用
     const ids = ['btn-close', 'btn-add-part', 'btn-del-part', 'btn-import-file',
         'btn-import-folder', 'btn-newfolder', 'btn-extract-all', 'btn-defrag', 'btn-destroy',
-        'btn-change-pwd', 'btn-audit', 'btn-verify', 'btn-duress', 'btn-yk'];
+        'btn-change-pwd', 'btn-audit', 'btn-verify', 'btn-duress', 'btn-file-key'];
     ids.forEach(id => { const el = $(id); if (el) el.disabled = !open; });
     $('btn-create').disabled = open;
     $('btn-open').disabled = open;
@@ -850,7 +850,7 @@ function setBusy(on) {
     if (_busyCount < 0) _busyCount = 0;
     const ids = ['btn-close', 'btn-add-part', 'btn-del-part', 'btn-import-file',
         'btn-import-folder', 'btn-newfolder', 'btn-extract-all', 'btn-defrag', 'btn-destroy',
-        'btn-duress', 'btn-yk',
+        'btn-duress', 'btn-file-key',
         // 3.0.1（#37 修复）：长操作期间这三个键同样冻结（后端串行化兜底之外
         // 的 UI 一致性）
         'btn-change-pwd', 'btn-audit', 'btn-verify'];
@@ -1564,9 +1564,9 @@ function bindEvents() {
     $('btn-extract-all').onclick = extractAllFiles;
     $('btn-defrag').onclick = defragmentVault;
     $('btn-destroy').onclick = destroyVault;
-    // 3.0.0：胁迫密码 / 硬件密钥管理
+    // 3.2.0：胁迫密码 / 文件密钥管理
     $('btn-duress').onclick = manageDuress;
-    $('btn-yk').onclick = manageYubikey;
+    $('btn-file-key').onclick = manageFileKey;
     $('btn-add-part').onclick = addPartition;
     $('btn-del-part').onclick = removePartition;
     // 2.8.0：改密码 / 操作记录 / 完整性体检 / 设置
@@ -2262,62 +2262,72 @@ async function _confirmDuressTwice() {
 }
 
 // 新建胁迫分区：别名 + 密码 → add_partition → 标记 → 引导添加诱饵文件
-// 3.0.1（F2）：响应不再经前端 —— 后端在用点现场挑战硬件（当前分区已启用
-// 二因子时），前端只传口令与意图，WebView 全程不接触响应字节。
+// 3.2.0（F2）：响应不再经前端 —— 后端从用户通过原生对话框选定的文件内容
+// 现场派生（必须凭一次性令牌使用路径），WebView 全程不接触响应字节。
 
-// 3.0.0：硬件密钥管理（当前分区启用 / 解除）。
-// L2（审计修复）：响应由后端对在位钥匙现场计算 —— IPC 不传响应字节，
-// 「用自选响应排他锁出他人分区」的路径不存在。
-async function manageYubikey() {
+// 3.2.0：文件密钥管理（把本地文件设为当前分区二次密钥 / 解除）。
+async function manageFileKey() {
     let status;
     try {
-        status = data_of(await invoke('yubikey_status'));
+        status = data_of(await invoke('file_key_status'));
     } catch (e) {
         showError(String(e));
         return;
     }
     const enabled = !!(status && status.enabled);
-    const present = !!(status && status.present);
+    const ready = !!(status && status.ready);
     const html =
-        '<p>设备：<b>' + (present ? 'YubiKey 在位' : '未检测到（请插入后重试）') + '</b></p>' +
-        '<p>当前分区：<b>' + (enabled ? '已启用硬件密钥二因子' : '未启用') + '</b></p>' +
-        '<p>启用后打开本分区需要物理钥匙（槽 2 HMAC-SHA1 挑战-响应）参与验证：' +
-        '口令 + 钥匙两段独立因子。<b>钥匙丢失且无法复现响应时本分区数据无法打开</b>' +
-        '（其他分区不受影响）。前提：YubiKey 槽 2 已配置为挑战-响应凭证' +
-        '（<code>ykman otp chresp -H 2</code> 或个人化工具）。</p>';
+        '<p>当前分区：<b>' + (enabled ? '已启用文件密钥二因子' : '未启用') + '</b></p>' +
+        '<p>会话响应：<b>' + (ready ? '已就绪' : '未就绪') + '</b></p>' +
+        '<p>可将任意一个本地文件设为二次密钥：以后打开本分区除主密码外，还需选择同一个文件。' +
+        '二次密钥响应由后端根据<b>文件内容 + 保险柜挑战盐</b>确定性派生，不离开后端、不落盘；' +
+        '口令 + 文件构成两段独立因子。<b>文件丢失或内容被改动后，本分区数据将无法打开</b>' +
+        '（其他分区不受影响）。建议选用高熵随机文件并另行备份，避免编辑或云同步改动内容。</p>';
     const buttons = [];
     if (!enabled) {
-        buttons.push({ text: '为当前分区启用', cls: 'btn-ok', action: enableYk2fa });
+        buttons.push({ text: '选择文件并启用', cls: 'btn-ok', action: enableFileKey2fa });
     } else {
-        buttons.push({ text: '解除当前分区', cls: 'btn-ok', action: disableYk2fa });
+        buttons.push({ text: '解除当前分区', cls: 'btn-ok', action: disableFileKey2fa });
     }
     buttons.push({ text: '关闭', cls: 'btn-cancel' });
-    showDialog('硬件密钥（YubiKey）', html, buttons);
+    showDialog('文件密钥（二次密钥）', html, buttons);
 }
 
-async function enableYk2fa() {
+// 通过后端原生对话框选择文件密钥，返回一次性令牌与路径（取消返回 null）
+async function pickFileKey() {
+    const pick = await invoke('dialog_pick_file_key').catch(e => { showError(String(e)); return null; });
+    if (!pick || !pick.token || !pick.paths || !pick.paths.length) return null;
+    return { path: pick.paths[0], token: pick.token };
+}
+
+async function enableFileKey2fa() {
+    const fk = await pickFileKey();
+    if (!fk) return;
     const pwd = await new Promise(resolve => {
         showInput('验证当前分区密码', '输入当前分区密码：', '', resolve, true, () => resolve(null));
     });
     if (!pwd) return;
-    setStatus('请触摸 YubiKey 完成验证…');
+    setStatus('正在启用文件密钥二因子…');
     try {
-        await invoke('enable_yubikey_2fa', { confirmPassword: pwd, keyFilePath: null });
-        setStatus('硬件密钥二因子已启用（本分区）');
+        await invoke('enable_file_key_2fa', {
+            confirmPassword: pwd, keyFilePath: null,
+            fileKeyPath: fk.path, fileKeyToken: fk.token,
+        });
+        setStatus('文件密钥二因子已启用（本分区）；请妥善保存所选文件');
     } catch (e) {
         showError(String(e));
     }
 }
 
-async function disableYk2fa() {
+async function disableFileKey2fa() {
     const pwd = await new Promise(resolve => {
         showInput('验证当前分区密码', '输入当前分区密码：', '', resolve, true, () => resolve(null));
     });
     if (!pwd) return;
-    setStatus('请触摸 YubiKey 完成验证…');
+    setStatus('正在解除文件密钥二因子…');
     try {
-        await invoke('disable_yubikey_2fa', { confirmPassword: pwd, keyFilePath: null });
-        setStatus('硬件密钥二因子已解除（本分区）');
+        await invoke('disable_file_key_2fa', { confirmPassword: pwd, keyFilePath: null });
+        setStatus('文件密钥二因子已解除（本分区）');
     } catch (e) {
         showError(String(e));
     }
@@ -2445,29 +2455,25 @@ async function flowRehearseDuress(parts) {
     );
 }
 
-// ───────────────── 3.0.0：硬件密钥（YubiKey，可选二因子）─────────────────
-// 统一的开柜调用：先走普通口令；失败且检测到 YubiKey 时引导触摸钥匙重试
-//（启用二因子的分区需要；未启用的分区两种路径都可开）。零格式变更设计。
+// ───────────────── 3.2.0：文件密钥（可选二因子）─────────────────
+// 先走普通口令；失败时引导选择文件密钥重试（启用二因子的分区需要，
+// 未启用的分区两种路径都可开）。零格式变更设计。
 async function invokeOpenVault(filePath, pwd) {
     try {
-        const r = await invoke('open_vault', { path: filePath, password: pwd, keyFilePath: null });
-        return r;
+        return await invoke('open_vault', { path: filePath, password: pwd, keyFilePath: null });
     } catch (e) {
-        // 未检测到 YubiKey 时直接按原错误走（密码错误内联提示）
-        let present = false;
-        try {
-            const st = data_of(await invoke('yubikey_status'));
-            present = !!(st && st.present);
-        } catch (_) { /* 探测失败按无钥匙处理 */ }
-        if (!present) throw e;
         const useKey = await uiAsk(
-            '检测到硬件密钥（YubiKey）。\n\n是否用硬件密钥重试开柜？（启用硬件密钥二因子的分区需要；将请求触摸密钥）',
-            { title: '硬件密钥', type: 'info' }
+            '解锁失败。\n\n是否选择文件密钥重试开柜？（启用文件密钥二因子的分区需要；须选择与启用时一致的文件）',
+            { title: '文件密钥', type: 'info' }
         );
         if (!useKey) throw e;
-        // 3.0.1（F2）：只声明意图（useYubikey），响应由后端现场挑战硬件
-        const r = await invoke('open_vault', { path: filePath, password: pwd, keyFilePath: null, useYubikey: true });
-        return r;
+        const fk = await pickFileKey();
+        if (!fk) throw e;
+        // 3.2.0：只传意图 + 对话框令牌路径，响应由后端现场从文件内容派生
+        return await invoke('open_vault', {
+            path: filePath, password: pwd, keyFilePath: null,
+            useFileKey: true, fileKeyPath: fk.path, fileKeyToken: fk.token,
+        });
     }
 }
 

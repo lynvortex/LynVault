@@ -54,7 +54,7 @@ impl Vault {
     ///
     /// 必须提供**当前密码**（或等价的密钥文件）：防止他人在已解锁的机器上
     /// 改密锁死真正的主人。新密码 ≥ 12 字符（与创建一致，按字符数）。
-    /// 3.0.0：新增 `yk_response` —— 当前分区启用了硬件密钥二因子时必须提供
+    /// 3.0.0：新增 `file_key_response` —— 当前分区启用了文件密钥二因子时必须提供
     /// （验证用；新包裹保留二因子状态）。未启用时传 None。
     pub fn change_password<F: Fn(usize)>(
         &mut self,
@@ -62,7 +62,7 @@ impl Vault {
         new_password: &str,
         key_file_data: Option<&[u8]>,
         progress: Option<F>,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         if !self.is_open() {
             return Err(VaultError::NotOpen);
@@ -89,7 +89,7 @@ impl Vault {
                     key_file_data,
                     VERSION_V5,
                     VERSION_V6,
-                    yk_response,
+                    file_key_response,
                 )
             }
             VERSION_V6 => self.change_password_envelope(
@@ -98,7 +98,7 @@ impl Vault {
                 key_file_data,
                 VERSION_V6,
                 VERSION_V6,
-                yk_response,
+                file_key_response,
             ),
             VERSION_V4 => self.change_password_v4_upgrade(
                 current_password,
@@ -121,7 +121,7 @@ impl Vault {
         key_file_data: Option<&[u8]>,
         from_version: u8,
         to_version: u8,
-        yk_response: Option<&[u8; 20]>,
+        file_key_response: Option<&[u8; 20]>,
     ) -> Result<(), VaultError> {
         debug_assert!(matches!(from_version, VERSION_V5 | VERSION_V6));
         debug_assert!(matches!(to_version, VERSION_V5 | VERSION_V6));
@@ -135,10 +135,10 @@ impl Vault {
         // M-4（审计修复）：二因子检查前置 —— 会话状态已表明当前分区以混合 KEK
         // 包裹，此时不提供响应必然验证失败；提前给出准确指引，
         // 而不是让用户看到误导性的「当前密码或密钥文件不正确」。
-        let keep_yk = self.yubikey_wrapped;
-        if keep_yk && yk_response.is_none() {
+        let keep_file_key = self.file_key_wrapped;
+        if keep_file_key && file_key_response.is_none() {
             return Err(VaultError::Other(
-                "当前分区启用了硬件密钥二因子：请插入硬件密钥（触摸后重试）再修改密码".into(),
+                "当前分区启用了文件密钥二因子：请重新选择文件密钥后重试再修改密码".into(),
             ));
         }
 
@@ -148,7 +148,7 @@ impl Vault {
         let aad = key_wrap_aad(&prefix, &alias_field, &p.salt);
         let stored = p.wrapped_key.unwrap_or([0u8; WRAPPED_KEY_SIZE]);
         let mut unwrapped: Option<[u8; 32]> = None;
-        if let Some(resp) = yk_response {
+        if let Some(resp) = file_key_response {
             let mixed = Zeroizing::new(mix_kek_with_response(&kek, resp));
             unwrapped = unwrap_data_key(&mixed, &stored, &aad);
         }
@@ -169,7 +169,7 @@ impl Vault {
         if !verified {
             return Err(VaultError::Other("当前密码或密钥文件不正确".into()));
         }
-        // 3.0.0：二因子状态保持（keep_yk 已在验证前计算）—— 新包裹同样混合
+        // 3.0.0：二因子状态保持（keep_file_key 已在验证前计算）—— 新包裹同样混合
         //（响应参与），杜绝「改密码顺手降级二因子」
 
         // 2. 换盐重新包裹 data_key（数据密钥本身不变 → 所有密文继续有效）。
@@ -179,8 +179,8 @@ impl Vault {
         OsRng.fill_bytes(&mut new_salt);
         let new_kek = Zeroizing::new(derive_kek(new_password, key_file_data, &new_salt)?);
         // (true, Some(resp)) 时混合响应；否则沿用普通 KEK（值被移动，借用已结束）
-        let wrap_kek = if keep_yk {
-            let resp = yk_response.expect("keep_yk=true 时响应必已校验存在");
+        let wrap_kek = if keep_file_key {
+            let resp = file_key_response.expect("keep_file_key=true 时响应必已校验存在");
             Zeroizing::new(mix_kek_with_response(&new_kek, resp))
         } else {
             new_kek
@@ -437,8 +437,8 @@ impl Vault {
 
             // 7e. v6 头部（v4 布局的锁定区/签名随版本切换到新位置；3.0.0 起升级直达 v6）。
             // 3.0.0（M-2）：升级生成随机挑战盐（v4 存量保留区为全 0，此处一并启用）
-            let mut yk_salt = [0u8; 32];
-            OsRng.fill_bytes(&mut yk_salt);
+            let mut file_key_salt = [0u8; 32];
+            OsRng.fill_bytes(&mut file_key_salt);
             write_header_to_file(
                 &mut tmp_file,
                 VERSION_V6,
@@ -446,7 +446,7 @@ impl Vault {
                 &salt,
                 std::slice::from_ref(&new_part),
                 &new_keys.sign_key,
-                &yk_salt,
+                &file_key_salt,
             )?;
             tmp_file.flush()?;
             tmp_file.sync_all()?;
@@ -465,13 +465,13 @@ impl Vault {
             replace_vault_file(&temp_path, &vault_path)?;
             sync_parent_dir(&vault_path);
             // 3.1.1（审计修复）：挑战盐随返回值带出 —— 旧实现的成功分支从不
-            // 更新 self.yk_challenge_salt，下一次任意 update_header 都会把刚写入
+            // 更新 self.file_key_salt，下一次任意 update_header 都会把刚写入
             // 的随机盐覆盖回会话里的全 0，与 F19「盐终生不变」的不变量矛盾。
-            Ok((new_part, yk_salt))
+            Ok((new_part, file_key_salt))
         })();
 
         match result {
-            Ok((new_part, yk_salt)) => {
+            Ok((new_part, file_key_salt)) => {
                 // 8. 备份已无用（替换已提交）：DoD 擦除。
                 // 3.0.1（F29 修复）：与失败路径同一纪律 —— .bak 是**旧口令仍能
                 // 打开的整柜副本**，改口令通常正因为旧口令可能已泄露，残留副本
@@ -547,7 +547,7 @@ impl Vault {
                 self.format_version = VERSION_V6;
                 // 3.1.1：把本次生成的挑战盐固化进会话（否则下一次 update_header
                 // 会用旧值覆盖刚写入头部的随机盐）
-                self.yk_challenge_salt = yk_salt;
+                self.file_key_salt = file_key_salt;
                 self.data_key = Some(LockedKey::new(*data_key)); // Zeroizing 解包 → 装箱驻留
                 self.enc_key = Some(LockedKey::new(new_keys.enc_key));
                 self.auth_key = Some(LockedKey::new(new_keys.auth_key));
@@ -921,7 +921,7 @@ impl Vault {
             let lock_state = &self.lock_state;
             let salt = &self.salt;
             let partitions = &self.partitions;
-            let yk_salt = self.yk_challenge_salt;
+            let file_key_salt = self.file_key_salt;
             write_header_to_file(
                 &mut tmp_file,
                 self.format_version,
@@ -929,7 +929,7 @@ impl Vault {
                 salt,
                 partitions,
                 &sign_key,
-                &yk_salt,
+                &file_key_salt,
             )?;
             tmp_file.flush()?;
             tmp_file.sync_all()?;

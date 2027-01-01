@@ -76,9 +76,9 @@ pub fn read_lock_info(path: &Path) -> Result<LockInfo, VaultError> {
     })
 }
 
-/// 3.0.0：读取保险柜盐（开柜前的硬件密钥挑战派生用）。
+/// 3.0.0：读取保险柜盐（开柜前的文件密钥挑战派生用）。
 /// 盐本身是头部公开字段（73..105），与 read_lock_info 同级 —— 不泄露任何秘密，
-/// 仅用于派生挑战；响应的计算能力在物理钥匙内。
+/// 仅用于派生挑战；响应的计算能力在文件密钥内。
 pub fn read_vault_salt(path: &Path) -> Result<[u8; 32], VaultError> {
     let mut f = File::open(path)?;
     let mut sniff = [0u8; 9];
@@ -96,10 +96,10 @@ pub fn read_vault_salt(path: &Path) -> Result<[u8; 32], VaultError> {
     Ok(salt)
 }
 
-/// 3.0.0（M-2）：读取头部硬件密钥挑战盐（保留区 9..41）。
+/// 3.0.0（M-2）：读取头部文件密钥挑战盐（保留区 9..41）。
 /// v4 存量柜 / 未轮换过的 v5 存量柜读出全 0 —— 与历史行为等价（挑战恒定），
 /// 首次成功开柜后即轮换为随机盐。
-pub fn read_vault_yk_salt(path: &Path) -> Result<[u8; 32], VaultError> {
+pub fn read_vault_file_key_salt(path: &Path) -> Result<[u8; 32], VaultError> {
     let mut f = File::open(path)?;
     let mut sniff = [0u8; 9];
     f.read_exact(&mut sniff)?;
@@ -110,10 +110,10 @@ pub fn read_vault_yk_salt(path: &Path) -> Result<[u8; 32], VaultError> {
         VERSION_V4 | VERSION_V5 | VERSION_V6 => {}
         v => return Err(VaultError::Other(format!("不支持的保险柜格式版本 {}", v))),
     }
-    f.seek(SeekFrom::Start(YK_SALT_OFFSET as u64))?;
-    let mut yk_salt = [0u8; SALT_LEN];
-    f.read_exact(&mut yk_salt)?;
-    Ok(yk_salt)
+    f.seek(SeekFrom::Start(FILE_KEY_SALT_OFFSET as u64))?;
+    let mut file_key_salt = [0u8; SALT_LEN];
+    f.read_exact(&mut file_key_salt)?;
+    Ok(file_key_salt)
 }
 
 /// 写入完整头部（含签名）—— 按格式版本分发（**直接写入**，仅适用于全新文件：
@@ -126,7 +126,7 @@ pub(crate) fn write_header_to_file(
     salt: &[u8; 32],
     partitions: &[PartitionInfo],
     sign_key: &[u8; 32],
-    yk_challenge_salt: &[u8; 32],
+    file_key_salt: &[u8; 32],
 ) -> Result<(), VaultError> {
     match version {
         // v4 保留区保持全 0（二因子不适用于 v4，挑战盐无意义）
@@ -143,7 +143,7 @@ pub(crate) fn write_header_to_file(
                 salt,
                 partitions,
                 sign_key,
-                yk_challenge_salt,
+                file_key_salt,
             )?,
         ),
         v => Err(VaultError::Other(format!("未知的保险柜格式版本: {}", v))),
@@ -173,7 +173,7 @@ pub(crate) fn write_header_journaled(
     salt: &[u8; 32],
     partitions: &[PartitionInfo],
     sign_key: &[u8; 32],
-    yk_challenge_salt: &[u8; 32],
+    file_key_salt: &[u8; 32],
 ) -> Result<(), VaultError> {
     let header: Vec<u8> = match version {
         VERSION_V4 => build_header_v4(lock_state, salt, partitions, sign_key).to_vec(),
@@ -183,7 +183,7 @@ pub(crate) fn write_header_journaled(
             salt,
             partitions,
             sign_key,
-            yk_challenge_salt,
+            file_key_salt,
         )?
         .to_vec(),
         v => return Err(VaultError::Other(format!("未知的保险柜格式版本: {}", v))),
@@ -433,7 +433,7 @@ pub(crate) fn build_header_envelope(
     salt: &[u8; 32],
     partitions: &[PartitionInfo],
     sign_key: &[u8; 32],
-    yk_challenge_salt: &[u8; 32],
+    file_key_salt: &[u8; 32],
 ) -> Result<[u8; HEADER_SIZE_V5], VaultError> {
     debug_assert!(matches!(version, VERSION_V5 | VERSION_V6));
     let mut header = [0u8; HEADER_SIZE_V5];
@@ -446,12 +446,12 @@ pub(crate) fn build_header_envelope(
         let off = AUDIT_COUNT_OFFSET + i * 4;
         header[off..off + 4].copy_from_slice(&p.audit_count.to_le_bytes());
     }
-    // 3.0.0（M-2）：硬件密钥挑战盐写入保留区 9..41（在签名覆盖范围内）。
+    // 3.0.0（M-2）：文件密钥挑战盐写入保留区 9..41（在签名覆盖范围内）。
     // 该盐不参与 auth_tag 前缀与包裹 AAD 的绑定（前缀按「保留区全 0」的规范形
     // 重建，语义不变），仅用于派生挑战。
     // 3.0.1（F19）：盐在 create 时随机生成一次、此后终生不变 —— 开柜路径
     // **禁止**轮换本盐（历史上轮换过一次即砖死二因子保险柜，见 session.rs）。
-    header[YK_SALT_OFFSET..YK_SALT_END].copy_from_slice(yk_challenge_salt);
+    header[FILE_KEY_SALT_OFFSET..FILE_KEY_SALT_END].copy_from_slice(file_key_salt);
     header[SALT_OFFSET..HEADER_PREFIX_LEN].copy_from_slice(salt);
     header[ENTRY_COUNT_OFFSET] = MAX_PARTITIONS as u8;
 
@@ -650,8 +650,8 @@ mod tests {
         assert_eq!(HEADER_PREFIX_LEN, SALT_OFFSET + SALT_LEN);
         assert_eq!(ENTRY_COUNT_OFFSET, HEADER_PREFIX_LEN);
         assert_eq!(ENTRY_BASE, HEADER_PREFIX_LEN + 1);
-        // 预留区 9..41 为硬件密钥盐，41..73 为审计锚点 —— 两段首尾相接
-        assert_eq!(YK_SALT_END, AUDIT_COUNT_OFFSET);
+        // 预留区 9..41 为文件密钥盐，41..73 为审计锚点 —— 两段首尾相接
+        assert_eq!(FILE_KEY_SALT_END, AUDIT_COUNT_OFFSET);
         // v5/v6：条目区结束处正是锁定区起点
         assert_eq!(
             LOCK_OFFSET_V5,

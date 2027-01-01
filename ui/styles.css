@@ -1,3 +1,12 @@
+/* 3.2.0：非中文 Windows 缺少微软雅黑时的中文兜底字体（Noto Sans SC 子集，SIL OFL-1.1）
+   —— 仅当系统字体链无 CJK 字形时才会被 WebView2 使用，不改动已安装雅黑机器的观感 */
+@font-face {
+    font-family: 'LynVault CJK Fallback';
+    src: url('fonts/NotoSansSC-subset.woff2') format('woff2');
+    font-weight: 100 900;
+    font-display: swap;
+}
+
 :root {
     --ink: #172333;
     --muted: #657589;
@@ -87,7 +96,7 @@ body.theme-vivid {
 * { margin: 0; padding: 0; box-sizing: border-box; }
 html, body { background: transparent; }
 body {
-    font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    font-family: 'Segoe UI', 'Microsoft YaHei', 'Microsoft YaHei UI', 'Microsoft JhengHei', 'LynVault CJK Fallback', sans-serif;
     font-size: 13px;
     color: var(--ink);
     user-select: none;

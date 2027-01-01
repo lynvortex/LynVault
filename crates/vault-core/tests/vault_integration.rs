@@ -1779,7 +1779,7 @@ fn duress_clear_mark_disables_trigger() {
     assert_eq!(v4.load_file_data("/secret.txt").unwrap(), b"top secret");
 }
 
-// ═══════════════ 3.0.0：硬件密钥二因子（响应注入 —— 无需真钥匙）═══════════════
+// ═══════════════ 3.0.0：文件密钥二因子（响应注入 —— 无需真钥匙）═══════════════
 
 /// 3.0.1（F19 回归修复）：响应必须由**文件中的挑战盐**派生 —— 模拟真实
 /// 「钥匙对挑战算响应」的确定性函数（SHA-256 截断模拟 HMAC-SHA1；vault-core
@@ -1787,8 +1787,8 @@ fn duress_clear_mark_disables_trigger() {
 /// 类缺陷完全无法被端到端测试发现（3.0.0 F19 因此漏网）。
 fn hardware_response(path: &std::path::Path) -> [u8; 20] {
     use sha2::{Digest, Sha256};
-    let salt = vault_core::read_vault_yk_salt(path).expect("读取挑战盐");
-    let challenge = vault_core::crypto::derive_yubikey_challenge(&salt);
+    let salt = vault_core::read_vault_file_key_salt(path).expect("读取文件密钥挑战盐");
+    let challenge = vault_core::crypto::derive_file_key_challenge(&salt);
     let d = Sha256::digest(challenge);
     let mut resp = [0u8; 20];
     resp.copy_from_slice(&d[..20]);
@@ -1798,8 +1798,8 @@ fn hardware_response(path: &std::path::Path) -> [u8; 20] {
 /// 启用 → 无响应拒绝 → 带响应可开 → **连续重开不砖化（F19 回归）** →
 /// 改密码保留二因子 → 解除复原
 #[test]
-fn yubikey_2fa_full_lifecycle() {
-    let dir = tempdir("yk2fa");
+fn file_key_2fa_full_lifecycle() {
+    let dir = tempdir("fk2fa");
     let path = dir.join("yk.lyt");
     const PWD2: &str = "hardware key vault pwd";
 
@@ -1808,8 +1808,8 @@ fn yubikey_2fa_full_lifecycle() {
     let src = write_src(&dir, "hw.txt", b"hardware protected");
     v.import_file(&src, "/hw.txt").unwrap();
     let resp = hardware_response(&path);
-    v.enable_yubikey_2fa(PWD2, None, &resp).unwrap();
-    assert!(v.is_yubikey_2fa_active().unwrap());
+    v.enable_file_key_2fa(PWD2, None, &resp).unwrap();
+    assert!(v.is_file_key_2fa_active().unwrap());
     v.close();
 
     // 无响应：密码正确也拒绝
@@ -1861,12 +1861,12 @@ fn yubikey_2fa_full_lifecycle() {
     v4.open_and_authenticate(&path, "new hardware pwd 999", None, Some(&resp))
         .unwrap();
     assert!(
-        v4.is_yubikey_2fa_active().unwrap(),
+        v4.is_file_key_2fa_active().unwrap(),
         "改密码必须保留二因子状态"
     );
 
     // 解除后无响应可开
-    v4.disable_yubikey_2fa("new hardware pwd 999", None, &resp)
+    v4.disable_file_key_2fa("new hardware pwd 999", None, &resp)
         .unwrap();
     v4.close();
     let mut v5 = Vault::default();
@@ -1877,24 +1877,24 @@ fn yubikey_2fa_full_lifecycle() {
 
 /// 普通分区与二因子分区共存：双路径解包互不干扰
 #[test]
-fn yubikey_2fa_coexists_with_plain_partitions() {
+fn file_key_2fa_coexists_with_plain_partitions() {
     let dir = tempdir("ykcoexist");
     let path = dir.join("co.lyt");
     const MAIN_PWD: &str = "plain main partition";
-    const YK_PWD: &str = "yubikey second part";
+    const FK_PWD: &str = "file key second part";
 
     let mut v = Vault::default();
     v.create(&path, MAIN_PWD, None).unwrap();
     let src = write_src(&dir, "plain.txt", b"plain data");
     v.import_file(&src, "/plain.txt").unwrap();
-    v.add_partition("Yk", YK_PWD, None).unwrap();
+    v.add_partition("Fk", FK_PWD, None).unwrap();
     drop(v);
 
     // 打开二因子分区并启用
     let resp = hardware_response(&path);
     let mut v2 = Vault::default();
-    v2.open_and_authenticate(&path, YK_PWD, None, None).unwrap();
-    v2.enable_yubikey_2fa(YK_PWD, None, &resp).unwrap();
+    v2.open_and_authenticate(&path, FK_PWD, None, None).unwrap();
+    v2.enable_file_key_2fa(FK_PWD, None, &resp).unwrap();
     v2.close();
 
     // 无响应：普通分区可开（双路径普通命中）、二因子分区拒绝
@@ -1904,11 +1904,11 @@ fn yubikey_2fa_coexists_with_plain_partitions() {
     assert_eq!(v3.load_file_data("/plain.txt").unwrap(), b"plain data");
     v3.close();
     let mut v4 = Vault::default();
-    assert!(v4.open_and_authenticate(&path, YK_PWD, None, None).is_err());
+    assert!(v4.open_and_authenticate(&path, FK_PWD, None, None).is_err());
 
     // 带响应：二因子分区可开（混合命中）；普通分区也可开（混合未命中 → 普通命中）
     let mut v5 = Vault::default();
-    v5.open_and_authenticate(&path, YK_PWD, None, Some(&resp))
+    v5.open_and_authenticate(&path, FK_PWD, None, Some(&resp))
         .unwrap();
     v5.close();
     let mut v6 = Vault::default();
@@ -1916,43 +1916,43 @@ fn yubikey_2fa_coexists_with_plain_partitions() {
         .unwrap();
     assert_eq!(v6.load_file_data("/plain.txt").unwrap(), b"plain data");
     assert!(
-        !v6.is_yubikey_2fa_active().unwrap(),
+        !v6.is_file_key_2fa_active().unwrap(),
         "普通分区的会话不得误报二因子"
     );
 }
 
 /// 二因子分区上的胁迫触发：响应参与验证路径
 #[test]
-fn yubikey_2fa_partition_duress_flow() {
+fn file_key_2fa_partition_duress_flow() {
     let dir = tempdir("ykduress");
     let path = dir.join("ykd.lyt");
     const MAIN_PWD: &str = "plain main partition";
-    const YK_PWD: &str = "yubikey duress part";
+    const FK_PWD: &str = "file key duress part";
 
     let mut v = Vault::default();
     v.create(&path, MAIN_PWD, None).unwrap();
     let src = write_src(&dir, "secret.txt", b"top secret");
     v.import_file(&src, "/secret.txt").unwrap();
-    v.add_partition("Yk", YK_PWD, None).unwrap();
+    v.add_partition("Fk", FK_PWD, None).unwrap();
     drop(v);
 
     // 启用二因子（Yk 会话）
     let resp = hardware_response(&path);
     let mut v2 = Vault::default();
-    v2.open_and_authenticate(&path, YK_PWD, None, None).unwrap();
-    v2.enable_yubikey_2fa(YK_PWD, None, &resp).unwrap();
+    v2.open_and_authenticate(&path, FK_PWD, None, None).unwrap();
+    v2.enable_file_key_2fa(FK_PWD, None, &resp).unwrap();
     v2.close();
     // 主分区会话跨分区标记二因子分区（验证走混合路径）
     let mut v2b = Vault::default();
     v2b.open_and_authenticate(&path, MAIN_PWD, None, None)
         .unwrap();
-    v2b.set_duress_mark_on("Yk", YK_PWD, None, Some(&resp))
+    v2b.set_duress_mark_on("Fk", FK_PWD, None, Some(&resp))
         .unwrap();
     v2b.close();
 
     // 胁迫开柜（带响应）→ 主分区销毁
     let mut v3 = Vault::default();
-    v3.open_and_authenticate(&path, YK_PWD, None, Some(&resp))
+    v3.open_and_authenticate(&path, FK_PWD, None, Some(&resp))
         .expect("带响应的胁迫开柜必须成功");
     v3.close();
     let mut v4 = Vault::default();

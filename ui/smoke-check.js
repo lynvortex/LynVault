@@ -142,7 +142,7 @@ const STATIC_TREE = {
     dialog: ['dialog-title', 'dialog-body', 'dialog-buttons'],
     'startup-dialog': ['startup-list', 'sd-create', 'sd-open', 'sd-open-other'],
     app: ['titlebar', 'toolbar', 'nav', 'file-list', 'status-bar', 'repo-link',
-          'btn-close', 'btn-add-part', 'btn-del-part', 'btn-duress', 'btn-yk',
+          'btn-close', 'btn-add-part', 'btn-del-part', 'btn-duress', 'btn-file-key',
           'btn-import-file', 'btn-import-folder', 'btn-newfolder', 'btn-extract-all',
           'btn-defrag', 'btn-destroy', 'btn-change-pwd', 'btn-audit', 'btn-verify'],
     'ctx-menu': [],
@@ -185,11 +185,13 @@ const tauriInvoke = async (cmd, args) => {
         ];
     }
     if (cmd === 'get_duress_status') return { marked: false, partitions: ['Main', 'Decoy'], active: 'Main' };
-    if (cmd === 'yubikey_status') return { enabled: false, present: true };
+    if (cmd === 'file_key_status') return { enabled: false, ready: false };
+    if (cmd === 'dialog_pick_file_key') return { token: 'mock-token', paths: ['mock-file-key.bin'] };
     if (cmd === 'add_partition') return {};
     if (cmd === 'set_duress_mark') return {};
     if (cmd === 'clear_duress_mark') return {};
-    if (cmd === 'enable_yubikey_2fa') return {};
+    if (cmd === 'enable_file_key_2fa') return {};
+    if (cmd === 'disable_file_key_2fa') return {};
     if (cmd === 'duress_rehearsal') return { wiped: 1 };
     if (cmd === 'duress_scrub_partitions') return { scrubbed: 4096 };
     return { ok: true };
@@ -272,7 +274,7 @@ try {
         ok.push(['drag-drop registered', sandbox.__dragRegistered === true]);
         ok.push(['event listeners', (listened.includes('vault-file-requested') && listened.includes('vault-locked') && listened.includes('import-progress'))]);
 
-        // ── 胁迫密码 / 硬件密钥按钮完整链路（vm 内执行，返回结果数组）──
+        // ── 胁迫密码 / 文件密钥按钮完整链路（vm 内执行，返回结果数组）──
         const uiResults = vm.runInContext(`(async () => {
             const out = [];
             try {
@@ -292,18 +294,18 @@ try {
                     out.push(['duress sub-dialog clickable', sub.length >= 2 && sub.every(b => !b.disabled)]);
                 }
                 hideDialogSafe();
-                $('btn-yk').onclick();
+                $('btn-file-key').onclick();
                 await new Promise(r => setImmediate(r));
                 await new Promise(r => setImmediate(r));
-                out.push(['yubikey dialog opened', $('dialog-title').textContent.includes('硬件密钥')]);
+                out.push(['file key dialog opened', $('dialog-title').textContent.includes('文件密钥')]);
                 const yb = [...$('dialog-buttons').querySelectorAll('button')];
-                const ykEnable = yb.find(b => b.textContent.includes('启用'));
-                if (ykEnable) {
-                    ykEnable.click();
+                const fkEnable = yb.find(b => b.textContent.includes('启用'));
+                if (fkEnable) {
+                    fkEnable.click();
                     await new Promise(r => setImmediate(r));
                     await new Promise(r => setImmediate(r));
                     const sub = [...$('dialog-buttons').querySelectorAll('button')];
-                    out.push(['yubikey sub-dialog clickable', sub.length >= 2 && sub.every(b => !b.disabled)]);
+                    out.push(['file key sub-dialog clickable', sub.length >= 2 && sub.every(b => !b.disabled)]);
                 }
                 hideDialogSafe();
             } catch (e) {
