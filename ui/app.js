@@ -338,8 +338,10 @@ async function applySysIcon(spanEl, name, fallbackEmoji) {
 
 // N3 修复：支持"不立即关闭对话框"的按钮（用于密码框异步验证后再关闭）
 // Q6 修复：异步 action 执行期间禁用所有按钮，防止重复点击触发多次 invoke
-function showDialog(title, bodyHtml, buttons, wide) {
+function showDialog(title, bodyHtml, buttons, wide, cls) {
     const dlg = $('dialog');
+    dlg.classList.remove('settings-dialog');
+    if (cls) dlg.classList.add(cls);
     dlg.style.width = wide ? '80vw' : '';
     dlg.style.maxWidth = wide ? '900px' : '';
     $('dialog-title').textContent = title;
@@ -421,6 +423,7 @@ function hideDialog() {
     dlg.style.left = '';
     dlg.style.top = '';
     dlg.style.transform = 'translate(-50%, -50%)';
+    dlg.classList.remove('settings-dialog');
     // 仅在启动弹窗未显示时才隐藏 overlay
     // 否则会把启动弹窗的灰色遮罩一起隐藏
     if ($('startup-dialog').classList.contains('hidden')) {
@@ -1834,33 +1837,6 @@ function idleMinutes() {
     return Number.isFinite(m) && m >= 0 ? m : IDLE_DEFAULT_MINUTES;
 }
 
-function showEnablePersistence() {
-    showDialog('启动持久化',
-        '<p style="margin-bottom:6px;">选择配置文件存放位置：</p>' +
-        '<label class="persist-option"><input type="radio" name="persist-loc" value="portable" checked>' +
-        '<span><b>当前路径</b>（程序所在目录，配置随程序移动 —— 适配 U 盘 / 便携使用）</span></label>' +
-        '<label class="persist-option"><input type="radio" name="persist-loc" value="appdata">' +
-        '<span><b>用户文件夹</b>（%APPDATA%\\LynVault —— 适配固定安装 / 程序目录只读时）</span></label>' +
-        '<div id="persist-error" style="color:#ff6666;font-size:12px;min-height:14px;"></div>',
-        [
-            { text: '启动', cls: 'btn-ok', action: async () => {
-                const checked = document.querySelector('input[name="persist-loc"]:checked');
-                try {
-                    const path = await invoke('enable_persistence', { location: checked ? checked.value : 'portable' });
-                    settingsEnabled = true;
-                    setStatus('已启用持久化：' + path);
-                    setTimeout(() => openSettings(), 50); // 回到完整设置界面
-                    return true;
-                } catch (e) {
-                    $('persist-error').textContent = String(e);
-                    return false;
-                }
-            }},
-            { text: '取消', cls: 'btn-cancel' },
-        ]
-    );
-}
-
 async function openSettings() {
     let data;
     try {
@@ -1869,91 +1845,128 @@ async function openSettings() {
         showError(String(e));
         return;
     }
-    if (!data.enabled) {
-        // 未启用持久化：按设计只显示「启动持久化」入口
-        showDialog('设置',
-            '<div class="settings-persist-hint">当前未启用设置持久化 —— 主题、窗口尺寸、自动锁定时长不会保存。<br>启用后配置写入你选择的位置（U 盘便携 / 固定安装二选一）。</div>' +
-            '<button id="btn-enable-persist" class="persist-btn">启动持久化</button>',
-            [{ text: '关闭', cls: 'btn-cancel' }]
-        );
-        $('btn-enable-persist').onclick = () => showEnablePersistence();
-        return;
-    }
-    const s = data.settings;
+    const s = data.settings || { ...DEFAULT_SETTINGS };
+    // 3.2.1：无论是否启用持久化，都直接展示完整设置界面；未启用时调整结果
+    // 仅存进程内会话（本次运行有效），持久化位置作为设置内可选项
+    settingsEnabled = !!data.enabled;
+    appSettings = s;
     const themeSwatches = KNOWN_THEMES.map(t =>
         `<label class="theme-swatch" title="${t}"><input type="radio" name="cfg-theme" value="${t}" ${s.theme === t ? 'checked' : ''}><span class="swatch swatch-${t}"></span></label>`
     ).join('');
+    const persistGroup = data.enabled
+        ? '<div class="settings-group">' +
+          '<div class="sg-title">配置持久化</div>' +
+          '<div class="sg-desc">已启用，自动锁定 / 窗口尺寸 / 防截屏等设置会随程序保存。</div>' +
+          '</div>'
+        : '<div class="settings-group">' +
+          '<div class="sg-title">配置持久化</div>' +
+          '<div class="sg-desc">当前未启用持久化，设置仅在本次运行内有效（不写配置文件）。<br>需要跨重启保留时，可选择保存位置：</div>' +
+          '<div class="sg-persist-actions">' +
+          '<button id="btn-persist-portable" class="sg-persist-btn" title="配置文件写在程序所在目录，可随 U 盘携带">启用为便携模式</button>' +
+          '<button id="btn-persist-appdata" class="sg-persist-btn" title="配置文件写在用户配置目录，适配固定安装">启用为固定安装</button>' +
+          '</div>' +
+          '</div>';
+
+    function collectForm() {
+        const err = $('cfg-error');
+        err.textContent = '';
+        const w = parseFloat($('cfg-w').value);
+        const h = parseFloat($('cfg-h').value);
+        const mins = parseInt($('cfg-autolock').value, 10);
+        if (!Number.isFinite(w) || w < 480 || w > 3840 || !Number.isFinite(h) || h < 360 || h > 2160) {
+            err.textContent = '窗口尺寸无效（允许 480-3840 × 360-2160）';
+            return null;
+        }
+        if (!Number.isFinite(mins) || mins < 0 || mins > 240) {
+            err.textContent = '自动锁定时长无效（0-240 分钟）';
+            return null;
+        }
+        const checked = document.querySelector('input[name="cfg-theme"]:checked');
+        return {
+            theme: checked ? checked.value : 'blue',
+            autolock_minutes: mins,
+            window_width: w,
+            window_height: h,
+            anti_screenshot: $('cfg-anti').checked,
+        };
+    }
+
+    function applyLocal(newSettings, statusMsg) {
+        appSettings = newSettings;
+        applyTheme(newSettings.theme);
+        applyWindowSize(newSettings.window_width, newSettings.window_height);
+        resetIdleTimer();
+        setStatus(statusMsg);
+    }
+
+    async function saveWithGuard(newSettings, statusMsg) {
+        // 3.0.1（#8 前端）：保险柜打开期间降低安全等级（关防截屏 /
+        // 禁用自动锁）需当前分区口令确认 —— 与后端强制验证配对
+        const lowersSecurity = (!!appSettings && appSettings.anti_screenshot && !newSettings.anti_screenshot) ||
+            (!!appSettings && Number(appSettings.autolock_minutes) > 0 && newSettings.autolock_minutes === 0);
+        if (lowersSecurity && state.vaultOpen) {
+            return await new Promise(resolve => {
+                showInput('降低安全设置', '输入当前分区密码确认：', '', async (pwd) => {
+                    try {
+                        await invoke('save_settings', { settings: newSettings, confirmPassword: pwd || '' });
+                        applyLocal(newSettings, statusMsg);
+                        resolve(true);
+                        return true;
+                    } catch (e2) {
+                        showInlineInputError(String(e2));
+                        resolve(false);
+                        return false;
+                    }
+                }, true, null);
+            });
+        }
+        try {
+            await invoke('save_settings', { settings: newSettings });
+            applyLocal(newSettings, statusMsg);
+            return true;
+        } catch (e) {
+            const err = $('cfg-error');
+            if (err) err.textContent = String(e);
+            return false;
+        }
+    }
+
     showDialog('设置',
-        `<div class="settings-row"><label>主题：</label><div class="theme-swatches">${themeSwatches}</div></div>` +
-        `<div class="settings-row"><label>自动锁定（分钟，0=禁用）：</label><input type="text" id="cfg-autolock" value="${escapeAttr(String(s.autolock_minutes))}"></div>` +
-        `<div class="settings-row"><label>窗口尺寸：</label><span class="win-size"><input type="text" id="cfg-w" value="${escapeAttr(String(Math.round(s.window_width)))}"> × <input type="text" id="cfg-h" value="${escapeAttr(String(Math.round(s.window_height)))}"></span></div>` +
-        `<div class="settings-row"><label>防截屏保护：</label><input type="checkbox" id="cfg-anti" ${s.anti_screenshot ? 'checked' : ''}></div>` +
-        `<div id="cfg-error" style="color:#ff6666;font-size:12px;min-height:14px;"></div>` +
-        '<p class="audit-note">防截屏：开启后本窗口不会出现在截屏 / 录屏 / 远程共享画面中（Win10 2004+ 完全隐藏，旧系统显示为黑块；无法阻止物理拍摄）。</p>',
+        '<div class="settings-group">' +
+        '<div class="sg-title">主题</div>' +
+        `<div class="theme-swatches">${themeSwatches}</div>` +
+        '<div class="sg-desc">选择界面配色，保存后应用。</div>' +
+        '</div>' +
+        '<div class="settings-group">' +
+        '<div class="sg-title">自动锁定</div>' +
+        `<div class="settings-row"><label>空闲时长（分钟，0=禁用）</label><input type="text" id="cfg-autolock" value="${escapeAttr(String(s.autolock_minutes))}"></div>` +
+        '<div class="sg-desc">长时间无键鼠输入后自动关闭保险柜（密钥清零 + 审计落盘）。</div>' +
+        '</div>' +
+        '<div class="settings-group">' +
+        '<div class="sg-title">窗口尺寸</div>' +
+        `<div class="settings-row"><label>宽度 × 高度</label><span class="win-size"><input type="text" id="cfg-w" value="${escapeAttr(String(Math.round(s.window_width)))}"> × <input type="text" id="cfg-h" value="${escapeAttr(String(Math.round(s.window_height)))}"></span></div>` +
+        `<div class="sg-desc">保存后立即应用到当前窗口${data.enabled ? '，下次启动沿用' : '，下次启动恢复默认'}（480-3840 × 360-2160）。</div>` +
+        '</div>' +
+        '<div class="settings-group">' +
+        '<div class="sg-title">防截屏保护</div>' +
+        `<label class="sg-check"><input type="checkbox" id="cfg-anti" ${s.anti_screenshot ? 'checked' : ''}> 开启防截屏（Win10 2004+ 完全隐藏）</label>` +
+        '<div class="sg-desc">开启后本窗口不会出现在截屏 / 录屏 / 远程共享画面中；无法阻止物理拍摄。</div>' +
+        '</div>' +
+        persistGroup +
+        '<div id="cfg-error" style="color:#c73f5b;font-size:12px;min-height:14px;margin-top:4px;"></div>',
         [
             { text: '保存', cls: 'btn-ok', action: async () => {
-                const err = $('cfg-error');
-                const w = parseFloat($('cfg-w').value);
-                const h = parseFloat($('cfg-h').value);
-                const mins = parseInt($('cfg-autolock').value, 10);
-                if (!Number.isFinite(w) || w < 480 || w > 3840 || !Number.isFinite(h) || h < 360 || h > 2160) {
-                    err.textContent = '窗口尺寸无效（允许 480-3840 × 360-2160）';
-                    return false;
-                }
-                if (!Number.isFinite(mins) || mins < 0 || mins > 240) {
-                    err.textContent = '自动锁定时长无效（0-240 分钟）';
-                    return false;
-                }
-                const checked = document.querySelector('input[name="cfg-theme"]:checked');
-                const newSettings = {
-                    theme: checked ? checked.value : 'blue',
-                    autolock_minutes: mins,
-                    window_width: w,
-                    window_height: h,
-                    anti_screenshot: $('cfg-anti').checked,
-                };
-                // 3.0.1（#8 前端）：保险柜打开期间降低安全等级（关防截屏 /
-                // 禁用自动锁）需当前分区口令确认 —— 与后端强制验证配对
-                const lowersSecurity = (!!appSettings && appSettings.anti_screenshot && !newSettings.anti_screenshot) ||
-                    (!!appSettings && Number(appSettings.autolock_minutes) > 0 && newSettings.autolock_minutes === 0);
-                if (lowersSecurity && state.vaultOpen) {
-                    showInput('降低安全设置', '输入当前分区密码确认：', '', async (pwd) => {
-                        try {
-                            await invoke('save_settings', { settings: newSettings, confirmPassword: pwd || '' });
-                            settingsEnabled = true;
-                            appSettings = newSettings;
-                            applyTheme(newSettings.theme);
-                            applyWindowSize(newSettings.window_width, newSettings.window_height);
-                            resetIdleTimer();
-                            setStatus('设置已保存');
-                            return true;
-                        } catch (e2) {
-                            showInlineInputError(String(e2));
-                            return false;
-                        }
-                    }, true, null);
-                    return false; // 当前对话框让位给口令确认流程
-                }
-                try {
-                    await invoke('save_settings', { settings: newSettings });
-                    settingsEnabled = true;
-                    appSettings = newSettings;
-                    applyTheme(newSettings.theme);
-                    applyWindowSize(newSettings.window_width, newSettings.window_height);
-                    resetIdleTimer();
-                    setStatus('设置已保存');
-                    return true;
-                } catch (e) {
-                    err.textContent = String(e);
-                    return false;
-                }
+                const newSettings = collectForm();
+                if (!newSettings) return false;
+                return await saveWithGuard(newSettings, data.enabled ? '设置已保存' : '设置已生效（仅本次运行，未持久化）');
             }},
-            { text: '关闭持久化', cls: 'btn-cancel', action: async () => {
+            ...(data.enabled ? [{ text: '关闭持久化', cls: 'btn-cancel', action: async () => {
                 const ok = await uiAsk('关闭并删除配置文件？所有设置将恢复默认。', { title: '确认', type: 'warning' });
                 if (!ok) return false;
                 try {
                     await invoke('disable_persistence');
                     settingsEnabled = false;
+                    appSettings = null;
                     setStatus('已关闭持久化');
                     setTimeout(() => openSettings(), 50); // 关闭后回到「未启用」视图
                     return true;
@@ -1961,10 +1974,36 @@ async function openSettings() {
                     showError(String(e));
                     return false;
                 }
-            }},
+            }}] : []),
             { text: '取消', cls: 'btn-cancel' },
-        ]
+        ],
+        false, 'settings-dialog'
     );
+
+    if (!data.enabled) {
+        const bindPersist = (id, location) => {
+            const btn = $(id);
+            if (!btn) return;
+            btn.onclick = async () => {
+                const newSettings = collectForm();
+                if (!newSettings) return;
+                // 先把当前表单值应用到会话内，再由 enable_persistence 迁移写入所选位置
+                const ok = await saveWithGuard(newSettings, '设置已生效（仅本次运行）');
+                if (!ok) return;
+                try {
+                    await invoke('enable_persistence', { location });
+                    settingsEnabled = true;
+                    setStatus('已启用持久化');
+                    setTimeout(() => openSettings(), 50);
+                } catch (e) {
+                    const err = $('cfg-error');
+                    if (err) err.textContent = String(e);
+                }
+            };
+        };
+        bindPersist('btn-persist-portable', 'portable');
+        bindPersist('btn-persist-appdata', 'appdata');
+    }
 }
 
 async function changePassword() {

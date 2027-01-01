@@ -86,41 +86,46 @@ fn media_mime(ext: &str) -> Option<&'static str> {
 /// 扩展名白名单 + 分块布局（Legacy 拒绝）」，返回登记的会话级令牌。
 pub async fn mint_media_token(state: Arc<AppState>, vpath: String) -> Result<String, String> {
     run_blocking(&state, "mint_media_token", move |state| {
-        let ext = vpath.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        let mime = media_mime(&ext).ok_or("不支持的媒体格式（仅支持常见的音视频容器）")?;
         let mut guard = lock_vault(state)?;
         let vault = guard.as_mut().ok_or("保险柜未打开")?;
-        let (size, streamable) = vault.media_file_info(&vpath).map_err(|e| e.to_string())?;
-        if !streamable {
-            return Err(if size == 0 {
-                "空文件无法预览".into()
-            } else {
-                "该文件为旧版整段布局，不支持流式预览 —— 请提取后查看".into()
-            });
-        }
-        // 签发（按 vpath 去重：重签发替换同 vpath 旧令牌，不挤出其他在播
-        // 令牌；先清理过期条目；上限 64 超出才淘汰最旧）。
-        // 3.0.1（#14 修复）：锁失败显式报错（旧实现静默签发未注册令牌 ——
-        // 前端拿到一个必然 404 的死令牌）
-        use rand::RngCore;
-        let mut tb = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut tb);
-        let token: String = tb.iter().map(|b| format!("{:02x}", b)).collect();
-        {
-            let mut guard = match MEDIA_TOKENS.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            guard.retain(|(_, vp, issued)| vp != &vpath && issued.elapsed() < MEDIA_TOKEN_TTL);
-            if guard.len() >= 64 {
-                guard.remove(0);
-            }
-            guard.push((token.clone(), vpath, Instant::now()));
-        }
-        let _ = mime; // MIME 在协议层按扩展名再取（路径在此不含用户可控部分）
-        Ok(token)
+        issue_media_token(vault, &vpath)
     })
     .await
+}
+
+/// 3.2.1：对已打开的 Vault 校验并签发媒体令牌（主界面 IPC 与备用 GUI 共用）。
+pub(crate) fn issue_media_token(vault: &vault_core::Vault, vpath: &str) -> Result<String, String> {
+    let ext = vpath.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let mime = media_mime(&ext).ok_or("不支持的媒体格式（仅支持常见的音视频容器）")?;
+    let (size, streamable) = vault.media_file_info(vpath).map_err(|e| e.to_string())?;
+    if !streamable {
+        return Err(if size == 0 {
+            "空文件无法预览".into()
+        } else {
+            "该文件为旧版整段布局，不支持流式预览 —— 请提取后查看".into()
+        });
+    }
+    // 签发（按 vpath 去重：重签发替换同 vpath 旧令牌，不挤出其他在播
+    // 令牌；先清理过期条目；上限 64 超出才淘汰最旧）。
+    // 3.0.1（#14 修复）：锁失败显式报错（旧实现静默签发未注册令牌 ——
+    // 前端拿到一个必然 404 的死令牌）
+    use rand::RngCore;
+    let mut tb = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut tb);
+    let token: String = tb.iter().map(|b| format!("{:02x}", b)).collect();
+    {
+        let mut guard = match MEDIA_TOKENS.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.retain(|(_, vp, issued)| vp != vpath && issued.elapsed() < MEDIA_TOKEN_TTL);
+        if guard.len() >= 64 {
+            guard.remove(0);
+        }
+        guard.push((token.clone(), vpath.to_owned(), Instant::now()));
+    }
+    let _ = mime; // MIME 在协议层按扩展名再取（路径在此不含用户可控部分）
+    Ok(token)
 }
 
 /// 3.0.1（#14 修复）：校验 URL 中的 b64url(vpath) 段与登记的 vpath 一致
@@ -151,7 +156,9 @@ pub fn media_stream_response(
     request: &http::Request<Vec<u8>>,
 ) -> http::Response<Vec<u8>> {
     // L4（审计修复）：接入 catch() 纪律（panic 兜底为 500，与其余命令一致）
-    match catch("media_stream", || media_stream_inner(state, request)) {
+    match catch("media_stream", || {
+        media_stream_for_vault(&state.vault, request)
+    }) {
         Ok(resp) => resp,
         Err(e) => {
             log::warn!("媒体流式请求处理失败（区间已脱敏）: {}", e);
@@ -194,8 +201,9 @@ fn parse_byte_range(range: Option<&str>, file_size: u64, window: u64) -> Option<
     Some((start, end))
 }
 
-fn media_stream_inner(
-    state: &Arc<AppState>,
+/// 3.2.1：直接对共享保险柜会话处理流式请求（主界面协议层与备用 GUI 本地代理共用）。
+pub(crate) fn media_stream_for_vault(
+    vault_slot: &Mutex<Option<vault_core::Vault>>,
     request: &http::Request<Vec<u8>>,
 ) -> Result<http::Response<Vec<u8>>, String> {
     let not_found = || {
@@ -212,6 +220,12 @@ fn media_stream_inner(
     let path = request.uri().path().trim_start_matches('/');
     let Some((token, b64_segment)) = path.split_once('/') else {
         return not_found();
+    };
+    // 3.2.1：备用 GUI 的本地代理会在 b64 段后附加 .<ext>（白名单内），
+    // 让系统按扩展名关联到默认播放器；b64url 字符集不含 '.'，此处安全剥离。
+    let b64_segment = match b64_segment.rsplit_once('.') {
+        Some((base, ext)) if media_mime(ext).is_some() => base,
+        _ => b64_segment,
     };
     let vpath = {
         let mut guard = match MEDIA_TOKENS.lock() {
@@ -247,7 +261,7 @@ fn media_stream_inner(
     };
 
     // 3.0.1（#13 修复）：锁中毒恢复 —— 与命令层 into_inner() 纪律一致
-    let mut guard = match state.vault.lock() {
+    let mut guard = match vault_slot.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };

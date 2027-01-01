@@ -1,8 +1,10 @@
-# LynVault 3.2.0
+# LynVault 3.2.1
 
 抗取证加密保险柜 — 基于 wry + tao 自封薄壳（Rust）的桌面端加密文件管理系统。
 
-> **3.2.0 亮点**：Tauri 2 及其插件/配置/CLI 已彻底移除，`desktop/` 直接用 **wry + tao** 承载原有的 `ui/` HTML/CSS/JS 前端；`ui/tauri-shim.js` 提供 `window.__TAURI__` 兼容子集，底层走自写 IPC 白名单分发器。原有 egui 备用界面（`--gui` / 主界面无法启动时自动接管）保留不变。**可选二因子由 YubiKey 硬件密钥改为「文件密钥」**：用户选择任意本地文件作为二次密钥，不再依赖 PC/SC 硬件与 `libpcsclite`，保险柜格式保持不变。
+> **3.2.1 亮点**：egui 备用界面（`--gui` / 主界面无法启动时自动接管）与主 WebView 界面**功能全面对齐**：补齐平台安全加固（防截屏 / 剪贴板清空 / 锁屏睡眠自动关柜 / 系统级空闲看门狗 / 单实例与 `.lyt` 关联转发）、胁迫密码全套、设置持久化、音视频本地流代理预览，以及拖放 / 实时搜索 / 图片滚轮缩放 / 系统文件图标等交互细节；风格固定为纯白单一主题。**加密格式、保险柜版本与 3.2.0 完全一致，零格式变更，可直接升级**。详见「3.2.1 更新」。
+
+> **3.2.0 亮点**：Tauri 2 及其插件/配置/CLI 已彻底移除，`desktop/` 直接用 **wry + tao** 承载原有的 `ui/` HTML/CSS/JS 前端；`ui/tauri-shim.js` 提供 `window.__TAURI__` 兼容子集，底层走自写 IPC 白名单分发器。**可选二因子由 YubiKey 硬件密钥改为「文件密钥」**：用户选择任意本地文件作为二次密钥，不再依赖 PC/SC 硬件与 `libpcsclite`，保险柜格式保持不变。
 
 **3.0.0 大版本亮点**：v6 流式分块格式（单文件上限从 256 MiB 提升至 1 TiB，加解密内存恒定约 4 MiB）、胁迫密码（反胁迫最后防线）、可选硬件密钥二因子（3.2.0 起由文件密钥二因子取代，零格式变更）、Tauri 2 迁移（3.2.0 起由 wry + tao 取代）+ 核心库模块化重构、**音视频流式预览**（按需解密播放、明文不落盘）、读/加密流水线 + 导入提取进度、密钥驻留内存（防换出）、审计链头部锚点、cargo-fuzz 持续模糊测试。
 
@@ -65,7 +67,7 @@
   - `.doc` — OLE 复合文档 UTF-16LE 文本流扫描
   - `.csv` — 直接 UTF-8 渲染
   - **加密的 `.docx`/`.xlsx`**（2.7.0）：设置过「打开密码」的加密 Office 文档弹出口令输入框后**纯内存解密预览**，密文与明文全程不落盘，口令用后即清零。支持 **Office 2007 的 Standard Encryption**（版本 4.2/2.2/3.2 头，SHA-1 迭代派生 + AES-ECB）与 **Office 2010+ 的 Agile Encryption**（AES-CBC + SHA-1/256/384/512）；旧版 RC4 加密（`.doc`/`.xls` 二进制加密）不支持
-- **音视频流式预览（3.0.0）**：MP4 / WebM / MKV / MOV / MP3 / OGG / WAV / FLAC 等常见音视频容器双击直接播放 —— 基于 v6 分块布局的随机访问解密：播放器通过自定义协议 `lynvault-media://` 发 Range 请求，后端只解密所需片段（每响应窗口 ≤ 16 MiB），**明文仅存在于播放器内存、全程不落盘、不完整加载**（拖动进度条只解密目标片段）；响应携带 `Cache-Control: no-store` 禁止 WebView 磁盘缓存。预览凭会话级令牌（关柜即作废）；v4/v5 时代的旧版整段布局文件不支持流式，维持「提取后查看」
+- **音视频流式预览（3.0.0；3.2.1 备用界面补齐）**：MP4 / WebM / MKV / MOV / MP3 / OGG / WAV / FLAC 等常见音视频容器双击直接播放 —— 基于 v6 分块布局的随机访问解密：主界面播放器通过自定义协议 `lynvault-media://` 发 Range 请求，后端只解密所需片段（每响应窗口 ≤ 16 MiB），**明文仅存在于播放器内存、全程不落盘、不完整加载**（拖动进度条只解密目标片段）；响应携带 `Cache-Control: no-store` 禁止 WebView 磁盘缓存。预览凭会话级令牌（关柜即作废）；v4/v5 时代的旧版整段布局文件不支持流式，维持「提取后查看」。**3.2.1 起 egui 备用界面共用同一套令牌与 Range 解密核心**，经 `127.0.0.1` 随机端口本地 HTTP 流代理拉起系统播放器（明文不落盘，关柜即停服清令牌；外部播放器进程不受防截屏保护）
 - 不支持的格式（含 `.pptx`，2.7.0 起移除预览支持）会提示导出后查看
 
 ### 5. 保险柜内安全删除
@@ -175,7 +177,7 @@
 ## 项目结构
 
 ```
-LynVault 3.2.0/
+LynVault 3.2.1/
 ├── Cargo.toml                 # Workspace 根配置（3.2.0：[patch.crates-io] 指向 vendor/glib）
 ├── Cargo.lock
 ├── rust-toolchain.toml        # 工具链钉死（与 CI 一致，可复现构建）
@@ -201,14 +203,15 @@ LynVault 3.2.0/
 │       ├── commands/
 │       │   ├── media.rs       # 3.1.0：媒体流式预览协议 + 令牌表 + Range 解析（含单测）
 │       │   └── icon.rs        # 3.1.0：Windows 文件类型图标（GDI 句柄守卫）
-│       ├── gui/               # 3.1.0：egui 备用前端（不依赖 WebView，主窗口创建失败 / --gui 时接管；3.2.0 保留）
-│       │   ├── mod.rs         # 入口与 op_* 后台操作（同进程直调 vault-core，无 IPC）
-│       │   ├── app.rs         # eframe 状态机（启动扫描 → 解锁 / 新建 → 文件管理）
-│       │   └── theme.rs       # 对齐 ui/styles.css 的浅色主题
+│       ├── gui/               # 3.1.0：egui 备用前端（不依赖 WebView，主窗口创建失败 / --gui 时接管；功能与主界面全面对齐）
+│       │   ├── mod.rs         # 入口、平台加固与 op_* 后台操作（同进程直调 vault-core，无 IPC）
+│       │   ├── app.rs         # eframe 状态机（启动扫描 → 解锁 / 新建 → 文件管理 + 管理/胁迫/设置窗口）
+│       │   ├── media_proxy.rs # 本地回环 HTTP 媒体流代理（复用 commands::media Range 解密 + 系统播放器）
+│       │   └── theme.rs       # 纯白单一风格主题、系统图标纹理与无边框窗口拖拽/缩放
 │       ├── image_safety.rs    # 3.1.1（LV-05）：图片预览尺寸 / 解码预算上限（主 WebView 与备用 GUI 共用）
 │       ├── config_codec.rs    # LYCFG 配置容器（HMAC / DPAPI 两模式）
 │       ├── file_key.rs        # 3.2.0：文件密钥响应派生（流式 SHA-256 + HMAC，64 MiB 上限）
-│       ├── settings.rs        # 设置持久化（便携 / 用户目录二选一）
+│       ├── settings.rs        # 会话设置 + 设置持久化（便携 / 用户目录二选一）
 │       ├── system_events.rs   # 锁屏/睡眠/注销监听（Windows）
 │       ├── clipboard_guard.rs # 开柜期间剪贴板即时清空（Windows）
 │       ├── single_instance.rs # 单实例 + 参数转发 + vault-file-requested 事件
@@ -243,7 +246,7 @@ LynVault 3.2.0/
 │           ├── fixtures/      # 3.0.0：v4/v5 兼容夹具（格式回归守卫）
 │           └── vault_integration.rs  # 集成测试（70 项；另有 lib 单元测试 44 项）
 └── ui/                        # 前端界面（vanilla JS，无构建步骤；编译期嵌入二进制）
-    ├── index.html             # 主界面（版本号与状态栏显示 3.2.0）
+    ├── index.html             # 主界面（版本号与状态栏显示 3.2.1）
     ├── styles.css             # 样式（五主题渐变）
     ├── smoke-check.js         # 前端脚本静态自检
     ├── tauri-shim.js          # 3.2.0：window.__TAURI__ 兼容层（core.invoke / event / window / dialog / opener）
@@ -292,7 +295,7 @@ LynVault 3.2.0/
 | `get_audit_log` | **审计日志查看**（2.8.0）：倒序返回内部操作记录（链式 HMAC 已校验） |
 | `verify_vault_integrity` | **全库完整性体检**（2.8.0）：逐文件 GCM 校验，过程发 `integrity-progress` 事件 |
 | `get_lock_info` | **锁定区信息**（2.8.0）：读取头部失败尝试计数（公开密钥校验，无需密码） |
-| `get_settings` / `enable_persistence` / `disable_persistence` / `save_settings` | **设置持久化**（2.8.0）：便携目录 / 用户目录二选一，主题 / 自动锁定时长 / 窗口尺寸 / 防截屏开关 |
+| `get_settings` / `enable_persistence` / `disable_persistence` / `save_settings` | **设置与持久化**（2.8.0，3.2.1 起会话级可调）：主题 / 自动锁定时长 / 窗口尺寸 / 防截屏开关未启用持久化时即时生效、仅本次运行有效；便携目录 / 用户目录二选一用于跨重启保存 |
 | `set_duress_mark` / `clear_duress_mark` | **胁迫分区标记 / 解除**（3.0.0）：参数为目标分区别名 + 目标分区密码；标记写入目标分区自身的加密索引 |
 | `get_duress_status` | **胁迫状态查询**（3.0.0）：当前分区是否带标记 + 分区总数 |
 | `duress_rehearsal` | **胁迫演练**（3.0.0）：对临时副本执行完整触发并验证，副本用后 DoD 擦除，原件零接触 |
@@ -304,10 +307,11 @@ LynVault 3.2.0/
 
 ## 设置持久化与主题（2.8.0）
 
-- 工具栏「设置」→ 未启用时仅显示「启动持久化」→ 选择配置位置：**当前路径**（exe 同目录，配置随程序移动，适配 U 盘）或**用户文件夹**（`%APPDATA%\LynVault`，适配固定安装）；程序目录只读时启用便携位置会明确报错
-- 启用后设置界面提供：**主题**（vivid=默认 / 蓝 / 紫 / 金 / 青五款同款透明渐变，切换即时生效）、**自动锁定时长**（分钟，0=禁用）、**窗口尺寸**（480-3840 × 360-2160，保存即应用并居中）、**防截屏开关**
+- 工具栏「设置」直接展示完整设置界面，不要求先启用持久化：**主题**（vivid=默认 / 蓝 / 紫 / 金 / 青五款同款透明渐变，切换即时生效）、**自动锁定**（分钟，0=禁用）、**窗口尺寸**（480-3840 × 360-2160，保存即应用并居中）、**防截屏保护**与**配置持久化**
+- 「配置持久化」为组内可选项：未启用时可选择「启用为便携模式」（exe 同目录，配置随程序移动，适配 U 盘）或「启用为固定安装」（`%APPDATA%\LynVault`，适配固定安装）；程序目录只读时启用便携位置会明确报错
 - 配置文件为明文 JSON 且**不含任何敏感信息**（无密码、无路径、无保险柜历史）；启动时 exe 目录优先、其次用户目录，都没有即未启用
-- 未启用持久化时以上设置项不可调（全部使用默认值：vivid 主题 / 2 分钟 / 窗口按主显示器自适应（宽 ≤1024、高 ≤ 屏高 80%）/ 防截屏开启）
+- 3.2.1 起未启用持久化时设置项同样可调：修改仅存进程内会话并立即生效，不写配置文件、重启回到默认值（vivid 主题 / 2 分钟 / 窗口按主显示器自适应（宽 ≤1024、高 ≤ 屏高 80%）/ 防截屏开启）
+- 3.2.1 起 egui 备用界面共用同一套会话 / 持久化设置：可调自动锁定时长、窗口尺寸与防截屏开关（保存后立即生效）；UI 固定为纯白单一风格，不提供主题切换
 
 ## 技术栈
 
@@ -316,7 +320,7 @@ LynVault 3.2.0/
 | 前端 | HTML + CSS + JavaScript (vanilla，无构建步骤) |
 | 界面壳 | **wry 0.57 + tao 0.37** 自封薄壳（3.2.0 移除 Tauri 2；`lynvault://` 自定义协议 + 自写白名单 RPC） |
 | 兼容层 | `ui/tauri-shim.js`（`__TAURI__` 子集；`index.html` 中先于 `app.js` 加载） |
-| 备用界面 | egui / eframe 0.29（3.1.0 起保留；`--gui` 或主窗口全部降级失败时接管） |
+| 备用界面 | egui / eframe 0.29（3.1.0 起保留；`--gui` 或主窗口全部降级失败时接管；与主界面功能对齐，含胁迫密码、防截屏 / 剪贴板 / 系统事件 / 空闲看门狗、设置持久化、音视频本地流代理预览） |
 | 后端 | Rust 2021 Edition（工具链经 rust-toolchain.toml 钉死） |
 | 加密 | aes-gcm (AES-256-GCM) / argon2 (Argon2id, 64MB/3 iter) / hkdf / hmac / sha2 |
 | 文件密钥二因子 | hmac / sha2 / zeroize（文件内容 + 挑战盐确定性派生 20 字节响应；无 PC/SC、无 libpcsclite 依赖） |
@@ -443,7 +447,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 - 媒体流式预览令牌（3.0.0 引入，3.1.0 调整语义）为**闲置过期**：令牌随会话签发、闲置 15 分钟失效，播放中每次 Range 请求都会续期（3.1.0 起为滑动窗口；旧实现按签发时刻固定过期，超过 15 分钟的音视频必然中途 404）；关柜 / 锁定 / 销毁 / 会话被顶替即全部作废，明文不落盘（响应 `Cache-Control: no-store`）。
 - 系统锁屏 / 睡眠 / 注销自动关闭（2.8.0）为 Windows 专属（Linux 桌面的 logind 事件暂未支持）；睡眠触发时的关闭为尽力而为（受系统给应用的处理时间窗限制，索引落盘沿用崩溃安全顺序，中断不会损坏文件）。
 - 口令经 WebView IPC（`window.ipc.postMessage` JSON）传输：`String` 在 WebView JS 堆、IPC JSON、serde 反序列化缓冲中存在多份无法零化的副本，命令层的 `zeroize` 只覆盖最后一跳 —— 这是 WebView 架构限制（3.2.0 改用 wry/tao 后本质不变），信任模型上与「本机存在恶意同用户进程即全面失守」一致（2.8.2 起在文档中如实声明）。
-- 3.2.0 兼容层（`ui/tauri-shim.js`）只实现前端实际用到的 `__TAURI__` 子集；`--gui` /「GUI启动」仍进入 egui 备用界面。若 WebView2 Runtime 缺失/损坏，主窗口全部降级重试失败后先以原生 MessageBox 给出原因与 Evergreen Runtime 安装指引，再切换 egui 备用界面（OpenGL 不可用的极老环境仍可能无法显示备用界面）。
+- 3.2.0 兼容层（`ui/tauri-shim.js`）只实现前端实际用到的 `__TAURI__` 子集；`--gui` /「GUI启动」仍进入 egui 备用界面。若 WebView2 Runtime 缺失/损坏，主窗口全部降级重试失败后先以原生 MessageBox 给出原因与 Evergreen Runtime 安装指引，再切换 egui 备用界面（OpenGL 不可用的极老环境仍可能无法显示备用界面）。3.2.1 起 egui 窗口同样接入防截屏、剪贴板清空、锁屏/睡眠/空闲自动关柜及单实例转发，但其音视频预览由系统播放器经本地流代理播放，**外部播放器进程不在防截屏保护范围内**（明文仍不落盘，响应 `Cache-Control: no-store`）。
 - 索引虚拟路径键**大小写敏感**：`/A.txt` 与 `/a.txt` 可共存（Linux 语义）。3.0.1（#30）起**创建/改名/移动路径在同父目录做大小写不敏感查重**（保险柜文件可能跨机器迁移，检查在所有平台生效），存量柜中的历史共存条目不受影响 —— 提取到 Windows 时仍按「目标已存在」失败计数反馈，覆盖需显式确认。
 - vpath 允许 `:` 等字符（仅禁控制字符/反斜杠/点段）：提取时由文件名清洗兜底，柜内名与落地名可能因清洗而不同。收紧字符集会使存量保险柜中含此类字符的条目无法访问，故保持宽松。
 - **v6 格式（3.0.0）旧版本 LynVault 无法打开**（v4/v5 保险柜继续兼容）；注意**修改密码（含 v4→v6 升级重加密）不保护已被攻击者事先复制的旧副本**——旧密文仍可用旧口令解，这是所有改密码实现的固有语义；v5 执行「修改密码」即自动升级 v6（仅头部重写、秒级，旧版将无法再打开该柜）；v4 改密码直达 v6（一次性全库重加密，需约 2× 磁盘空间）。v6 保险柜中的存量 v4/v5 时代文件保持 Legacy 整段布局，其单文件 256 MiB 内存上限依旧适用；新导入文件（非空）一律分块布局（上限 1 TiB）。
@@ -459,6 +463,29 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 - 3.2.0 移除 Tauri 后，Linux 侧仍经 wry 的 WebKitGTK 后端依赖 `libwebkit2gtk-4.1` + `libgtk-3.0`（rpm/deb 依赖保留）；口令经 IPC 存在多份副本的 WebView 架构性限制依然存在，信任模型不变。
 
 
+## 3.2.1 更新
+
+本版本为 **egui 备用界面功能对齐版**，功能改动集中在 `desktop/` 与界面资源（另同步各 crate 的版本号声明），**保险柜格式版本（v4/v5/v6）与加密参数均与 3.2.0 一致，可直接升级，无需迁移数据**。
+
+| 模块 | 内容 |
+|---|---|
+| 平台安全加固 | `--gui` 路径参与单实例与 `.lyt` 文件关联转发；从 eframe 窗口取 HWND 接入防截屏（`SetWindowDisplayAffinity`）；开柜启动剪贴板即时清空、关柜/退出/自动锁定停止；`system_events` 改为回调式 `spawn_with_lock`，接入锁屏/睡眠/注销自动关柜；新增系统级 `GetLastInputInfo` 空闲看门狗，统一清理会话文件密钥与媒体令牌 |
+| 胁迫密码全套 | 新增状态查询、标记 / 解除标记、演练、物理清理 5 个 `op_*` 后台操作；管理窗口补「胁迫密码」分组（分区下拉、目标密码、可选密钥文件，口令与密钥字节全路径 `zeroize`；清理含进度与两步确认） |
+| 音视频流式预览 | 新增 `desktop/src/gui/media_proxy.rs`：`127.0.0.1` 随机端口迷你 HTTP 服务，复用 `commands::media` 抽出的令牌签发与 Range 解密核心，URL 附扩展名白名单以关联系统播放器，`Cache-Control: no-store`，关柜即停服清令牌；按扩展名分流，不走 64 MiB 整文件读取上限，支持 v6 大文件 |
+| 设置与交互 | 补齐设置持久化（自动锁定时长 / 窗口尺寸 / 防截屏开关，保存后立即生效）与**会话级内存设置**（原版与 egui 均不再要求先启用持久化，未持久化时直接调整、即时生效、重启回默认），纯白单一风格背景（不设主题切换、标题栏不设 L 徽标）；工具栏按双行分组补齐与主界面对齐的「分区管理 / 整理保险柜 / 销毁保险箱 / 修改密码 / 完整性体检 / 胁迫密码 / 文件密钥」直达按钮（直达管理窗口对应分组）；原版设置弹窗同步采用分组卡片 + 冷灰分层视觉；拖放按文件/文件夹分类入队与 `.lyt` 打开、实时搜索 + Esc 恢复、图片滚轮缩放、Windows 系统文件图标纹理缓存、添加分区选密钥文件、空闲自动锁定前先加密保存未保存编辑 |
+
+说明：单文件提取的同名冲突经核对与主界面一致（默认拒绝覆盖并列出失败明细），未引入额外的覆盖确认逻辑。
+
+版本号统一为 `3.2.1`：`desktop/Cargo.toml`（唯一来源，打包脚本与 exe VERSIONINFO 由此派生）、`crates/vault-core/Cargo.toml`、`ui/index.html`（标题与状态栏）、`ui/tauri-shim.js` 与 `Cargo.lock`。
+
+**验证状态（如实说明）**
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`node --check ui/app.js`：全部通过。
+- `cargo test --workspace`：101 项全部通过（desktop 31 + vault-core 70，含会话设置单测）。
+- 真实 Windows 桌面（WebView2 Runtime 可用）实测：主界面 `LynVault 3.2.1` 与 `--gui` 备用界面均可正常启动，主窗口 `GetWindowDisplayAffinity` 均为 `WDA_EXCLUDEFROMCAPTURE (0x11)`；`--gui` 置为前台后桌面抓屏完全不含窗口内容，仅透出背后窗口；`WM_CLOSE` 正常退出无残留。
+- 主界面「GUI启动」切换到 `--gui` 时带 `--switch-to-gui` 标记，等待主实例退出释放单实例端口后再抢占，避免被当作第二实例转发导致双窗口消失。
+- 系统播放器对本地流代理的 Range 关联播放仍需在真实 Windows 桌面运行 `--gui` 确认，暂无自动化覆盖。
+- 3.2.1 Windows 发布产物已按命名约定放在仓库根目录：`LynVault-3.2.1-win64.exe`（x64，PE `0x8664`）与 `LynVault-3.2.1-win32.exe`（x86，PE `0x14C`），均由原生 MSVC 工具链 `--release --locked` 构建，VERSIONINFO 为 `3.2.1`；Linux `.deb` / `.rpm` 由新增的 `.github/workflows/release.yml` 在推 `v*` tag 时自动构建发布。
+
 ## 3.1.1 安全修复
 
 本轮依据漏洞审计报告（4 中危 + 3 低危 + 6 个失维护依赖；OSV 查询覆盖 733 个依赖版本对）逐项修复 LV-01 ~ LV-07，改动全部相对 3.1.0 基线（提交 `4a73eeb`）。
@@ -473,7 +500,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 | LV-06 | 低危 | `vendor/glib` + 根 `Cargo.toml` + `deny.toml` | RUSTSEC-2024-0429 / GHSA-wrw7-89jp-8q8g（glib `variant_iter` 未定义行为）：wry/tao 在 Linux 侧仍使用 gtk-rs 0.18，没有 glib ≥ 0.20 的兼容升级路径，改为在 `vendor/glib` 回移植上游 0.20 修复（`variant_iter.rs` 两行：可变指针 + `&mut` 输出参数），经 `[patch.crates-io]` 生效，`deny.toml` 记录带原因的豁免。**构建时勿删除 `vendor/glib`**。 |
 | LV-07 | 低危 | `desktop/src/commands.rs`、`file_key.rs`、`gui/mod.rs` | 口令、文件密钥摘要与挑战-响应缓冲统一用 `zeroize::Zeroizing` 包裹，离开作用域即清零，不留未零化的秘密副本（3.2.0 文件密钥沿用同一纪律）。 |
 
-版本号已统一为 `3.2.0`：`desktop/Cargo.toml`（3.2.0 起为唯一来源，打包脚本与 exe 资源均由此派生）、`crates/vault-core/Cargo.toml`、`ui/index.html`（标题与状态栏）与 `Cargo.lock`。
+3.1.1 发布时版本号曾统一为 `3.1.1`；`3.2.0` 起 `desktop/Cargo.toml` 成为唯一版本来源（打包脚本与 exe 资源由此派生），当前版本见文首与「3.2.1 更新」。
 
 **验证状态（如实说明）**
 - `cargo check --workspace --all-targets`：通过。
@@ -483,6 +510,10 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 - 3.1.1 交付时未产出任何安装包；本次发布构建补齐 Windows x64 / x86 与 Linux `.deb` / `.rpm` 四份产物（构建命令见下节），Windows 侧 DPAPI 与 Win32 文件句柄路径由此获得实际编译验证，**运行时行为仍未在真机逐项验证**。
 
 ## 编译与打包
+
+### GitHub Actions 自动发布（3.2.1 起）
+
+`.github/workflows/release.yml` 在推送 `v*` tag（例如 `v3.2.1`）时并行构建四份发布产物并自动上传到对应 GitHub Release：`LynVault-<版本>-win64.exe`、`LynVault-<版本>-win32.exe`、`lyn-vault_<版本>_amd64.deb`、`lyn-vault-<版本>-1.x86_64.rpm`。也可在仓库 Actions 页手动触发「Release」（`workflow_dispatch`，仅产出 workflow artifact，不创建 Release）。版本号统一读自 `desktop/Cargo.toml`，工具链与 CI 同为 `1.96.0`，构建带 `--locked`；Linux 侧系统依赖由 `ubuntu-latest` 上的 apt 安装，**无需本地 WSL / Docker**。
 
 ### Windows
 

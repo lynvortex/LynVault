@@ -15,8 +15,13 @@
 //   调用方；口令安全依靠「用后即清 + 不落日志」与主界面同一水位。
 // - 功能按分期交付：一期为文件管理主链路（开柜/浏览/导入/提取/预览/编辑）；
 //   3.1.1 补齐管理面（修改密码 / 分区增删 / 操作记录 / 完整性体检 / 整理 /
-//   销毁）；3.2.0 补齐文件密钥二因子开关；胁迫密码与设置持久化的图形化编辑仍待补齐
-//   （与主界面功能对齐表见设计讨论）。
+//   销毁）；3.2.0 补齐文件密钥二因子开关；3.2.1 与主界面全面对齐：
+//   胁迫密码全套（标记 / 解除 / 状态 / 演练 / 物理清理）、平台安全加固
+//   （防截屏 / 剪贴板即时清空 / 锁屏睡眠注销自动关柜 / 系统级空闲看门狗 /
+//   单实例与 .lyt 转发）、设置持久化（自动锁定 / 窗口尺寸 / 防截屏开关，
+//   纯白单一风格不做主题切换）、音视频本地流代理预览（media_proxy.rs，
+//   复用 commands::media 的 Range 解密核心并交系统播放器）以及拖放 / 实时
+//   搜索 / 图片滚轮缩放 / 系统图标 / 空闲锁前保存等交互细节。
 // - 主界面启动检测弹窗提供「GUI启动」入口：拉起 `--gui` 子进程后主窗口退出
 //   （commands::launch_gui_mode），两条前端路径共用同一份 vault-core 逻辑。
 //
@@ -24,6 +29,7 @@
 // 工作线程持锁**，UI 线程每帧仅 `try_lock` 探测存在性 —— 避免阻塞渲染。
 
 pub mod app;
+pub mod media_proxy;
 pub mod theme;
 
 use std::path::Path;
@@ -105,10 +111,13 @@ pub struct AuditRow {
     pub event: String,
 }
 
-/// 设置视图（GUI 设置窗口用；不含窗口尺寸等主界面专属项）
+/// 设置视图（GUI 设置窗口用；与 `settings::Settings` 的可见项对齐）
 #[derive(Clone, Debug)]
 pub struct SettingsView {
     pub autolock_minutes: u32,
+    pub anti_screenshot: bool,
+    pub window_width: u32,
+    pub window_height: u32,
     pub enabled: bool,
     pub location: Option<String>,
 }
@@ -140,6 +149,14 @@ pub enum OpPayload {
         ready: bool,
     },
     Settings(SettingsView),
+    /// 胁迫状态：(当前分区是否带标记, 当前分区别名, 全部分区别名)
+    DuressStatus {
+        marked: bool,
+        active: Option<String>,
+        partitions: Vec<String>,
+    },
+    /// 已把带令牌的本地流 URL 交给系统播放器（不在界面回显令牌）
+    MediaUrl,
 }
 
 /// UI 每帧轮询的操作消息
@@ -184,6 +201,14 @@ pub enum OpKind {
     FileKeyStatus,
     SettingsLoad,
     SettingsSave,
+    // 3.2.1：胁迫密码全套
+    DuressStatus,
+    DuressSetMark,
+    DuressClearMark,
+    DuressRehearsal,
+    DuressScrub,
+    // 3.2.1：音视频本地流代理预览
+    MediaPreview,
 }
 
 /// 进行中的后台操作句柄（UI 每帧 poll）
@@ -363,6 +388,7 @@ pub fn op_open(
                         Some(resp) => crate::commands::set_session_file_key_response(resp),
                         None => crate::commands::clear_session_file_key_response(),
                     }
+                    crate::clipboard_guard::start();
                     Ok(idx)
                 }
                 Err(e) => {
@@ -395,6 +421,7 @@ pub fn op_create(
             match vault.create(Path::new(&path), &password, key_data.as_deref()) {
                 Ok(()) => {
                     *shared.lock().unwrap_or_else(|p| p.into_inner()) = Some(vault);
+                    crate::clipboard_guard::start();
                     Ok(())
                 }
                 Err(e) => Err(vault_err(&e)),
@@ -416,6 +443,10 @@ pub fn op_close(shared: SharedVault) -> BusyOp {
             }
             *guard = None;
         }
+        crate::clipboard_guard::stop();
+        crate::commands::clear_session_file_key_response();
+        media_proxy::stop();
+        crate::commands::media::clear_media_tokens();
         let _ = tx.send(OpMsg::Finished(Ok(OpPayload::Summary(
             "保险柜已关闭".into(),
         ))));
@@ -1155,6 +1186,9 @@ pub fn op_settings_load() -> BusyOp {
                     .unwrap_or(false);
                 Ok(SettingsView {
                     autolock_minutes: s.autolock_minutes,
+                    anti_screenshot: s.anti_screenshot,
+                    window_width: s.window_width.round() as u32,
+                    window_height: s.window_height.round() as u32,
                     enabled: true,
                     location: Some(if portable {
                         "便携模式（程序所在目录）".into()
@@ -1163,19 +1197,29 @@ pub fn op_settings_load() -> BusyOp {
                     }),
                 })
             }
-            None => Ok(SettingsView {
-                autolock_minutes: 2,
-                enabled: false,
-                location: None,
-            }),
+            None => {
+                let s = crate::settings::load_effective();
+                Ok(SettingsView {
+                    autolock_minutes: s.autolock_minutes,
+                    anti_screenshot: s.anti_screenshot,
+                    window_width: s.window_width.round() as u32,
+                    window_height: s.window_height.round() as u32,
+                    enabled: false,
+                    location: None,
+                })
+            }
         };
         let _ = tx.send(OpMsg::Finished(result.map(OpPayload::Settings)));
     })
 }
 
-/// 保存设置。`enable_at` 非空表示同时启用持久化（首次保存必填）。
+/// 保存设置。`enable_at` 非空表示同时启用持久化；为空时若未启用持久化则仅更新
+/// 进程内会话设置（本次运行有效，不写盘），与「保存设置」按钮语义一致。
 pub fn op_settings_save(
     autolock_minutes: u32,
+    anti_screenshot: bool,
+    window_width: u32,
+    window_height: u32,
     enable_at: Option<crate::settings::ConfigLocation>,
 ) -> BusyOp {
     spawn_busy(OpKind::SettingsSave, "正在保存设置", move |tx| {
@@ -1184,16 +1228,19 @@ pub fn op_settings_save(
                 .map(|(_, s)| s)
                 .unwrap_or_default();
             s.autolock_minutes = autolock_minutes.min(240);
+            s.anti_screenshot = anti_screenshot;
+            s.window_width = window_width as f64;
+            s.window_height = window_height as f64;
             let s = s.sanitized();
             match enable_at {
                 Some(loc) => {
                     crate::settings::save_to(loc, &s)?;
+                    crate::settings::clear_session_settings();
                 }
-                None => {
-                    let path = crate::settings::active_config_path()
-                        .ok_or("未启用持久化，请先选择保存位置")?;
-                    crate::settings::save_at(&path, &s)?;
-                }
+                None => match crate::settings::active_config_path() {
+                    Some(path) => crate::settings::save_at(&path, &s)?,
+                    None => crate::settings::set_session_settings(s.clone()),
+                },
             }
             let view = match crate::settings::load_active() {
                 Some((path, saved)) => {
@@ -1202,6 +1249,9 @@ pub fn op_settings_save(
                         .unwrap_or(false);
                     SettingsView {
                         autolock_minutes: saved.autolock_minutes,
+                        anti_screenshot: saved.anti_screenshot,
+                        window_width: saved.window_width.round() as u32,
+                        window_height: saved.window_height.round() as u32,
                         enabled: true,
                         location: Some(if portable {
                             "便携模式（程序所在目录）".into()
@@ -1212,6 +1262,9 @@ pub fn op_settings_save(
                 }
                 None => SettingsView {
                     autolock_minutes: s.autolock_minutes,
+                    anti_screenshot: s.anti_screenshot,
+                    window_width: s.window_width.round() as u32,
+                    window_height: s.window_height.round() as u32,
                     enabled: false,
                     location: None,
                 },
@@ -1219,6 +1272,230 @@ pub fn op_settings_save(
             Ok(view)
         })();
         let _ = tx.send(OpMsg::Finished(result.map(OpPayload::Settings)));
+    })
+}
+
+// ───────────────── 3.2.1：胁迫密码全套 ─────────────────
+
+/// 查询当前分区胁迫标记状态与全部分区列表（不触碰标记本身，不写审计）。
+pub fn op_duress_status(shared: SharedVault) -> BusyOp {
+    spawn_busy(OpKind::DuressStatus, "正在查询胁迫状态", move |tx| {
+        let result = (|| -> Result<OpPayload, String> {
+            let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            let vault = guard.as_ref().ok_or("保险柜未打开")?;
+            Ok(OpPayload::DuressStatus {
+                marked: vault.is_duress_marked().map_err(|e| vault_err(&e))?,
+                active: vault.get_active_partition().map(|p| p.alias.clone()),
+                partitions: vault
+                    .get_partitions()
+                    .iter()
+                    .map(|p| p.alias.clone())
+                    .collect(),
+            })
+        })();
+        let _ = tx.send(OpMsg::Finished(result));
+    })
+}
+
+/// 设置 / 解除胁迫标记的共同后端（口令与密钥文件字节在所有路径上清零）。
+fn duress_mark_op(
+    shared: SharedVault,
+    kind: OpKind,
+    label: &str,
+    target_alias: String,
+    mut target_password: String,
+    key_file: Option<String>,
+    set_mark: bool,
+) -> BusyOp {
+    spawn_busy(kind, label, move |tx| {
+        let result = (|| -> Result<OpPayload, String> {
+            let key_data = crate::commands::load_key_file(&key_file)?;
+            let done = (|| -> Result<(), String> {
+                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                let vault = guard.as_mut().ok_or("保险柜未打开")?;
+                let fk = crate::commands::session_file_key_response(vault)?;
+                let fk_bytes = fk.as_ref().map(|z| **z);
+                if set_mark {
+                    vault.set_duress_mark_on(
+                        &target_alias,
+                        &target_password,
+                        key_data.as_deref(),
+                        fk_bytes.as_ref(),
+                    )
+                } else {
+                    vault.clear_duress_mark_on(
+                        &target_alias,
+                        &target_password,
+                        key_data.as_deref(),
+                        fk_bytes.as_ref(),
+                    )
+                }
+                .map_err(|e| vault_err(&e))
+            })();
+            if let Some(mut kd) = key_data {
+                kd.zeroize();
+            }
+            done.map(|_| {
+                OpPayload::Summary(
+                    if set_mark {
+                        "胁迫分区标记已设置（用该分区密码开柜将触发其他分区销毁）"
+                    } else {
+                        "胁迫分区标记已解除"
+                    }
+                    .into(),
+                )
+            })
+        })();
+        target_password.zeroize();
+        let _ = tx.send(OpMsg::Finished(result));
+    })
+}
+
+pub fn op_duress_set_mark(
+    shared: SharedVault,
+    target_alias: String,
+    target_password: String,
+    key_file: Option<String>,
+) -> BusyOp {
+    duress_mark_op(
+        shared,
+        OpKind::DuressSetMark,
+        "正在设置胁迫标记",
+        target_alias,
+        target_password,
+        key_file,
+        true,
+    )
+}
+
+pub fn op_duress_clear_mark(
+    shared: SharedVault,
+    target_alias: String,
+    target_password: String,
+    key_file: Option<String>,
+) -> BusyOp {
+    duress_mark_op(
+        shared,
+        OpKind::DuressClearMark,
+        "正在解除胁迫标记",
+        target_alias,
+        target_password,
+        key_file,
+        false,
+    )
+}
+
+/// 胁迫演练：在临时副本上真实触发，原件零接触。
+pub fn op_duress_rehearsal(
+    shared: SharedVault,
+    mut duress_password: String,
+    key_file: Option<String>,
+) -> BusyOp {
+    spawn_busy(
+        OpKind::DuressRehearsal,
+        "正在演练胁迫触发",
+        move |tx| {
+            let result = (|| -> Result<OpPayload, String> {
+                let key_data = crate::commands::load_key_file(&key_file)?;
+                let done = (|| -> Result<usize, String> {
+                    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    let vault = guard.as_mut().ok_or("保险柜未打开")?;
+                    let fk = crate::commands::session_file_key_response(vault)?;
+                    let fk_bytes = fk.as_ref().map(|z| **z);
+                    vault
+                        .duress_rehearsal(&duress_password, key_data.as_deref(), fk_bytes.as_ref())
+                        .map_err(|e| vault_err(&e))
+                })();
+                if let Some(mut kd) = key_data {
+                    kd.zeroize();
+                }
+                done.map(|wiped| {
+                    OpPayload::Summary(format!(
+                        "演练通过：临时副本上 {} 个其他分区已被覆写，原件零接触",
+                        wiped
+                    ))
+                })
+            })();
+            duress_password.zeroize();
+            let _ = tx.send(OpMsg::Finished(result));
+        },
+    )
+}
+
+/// 胁迫物理清理：随机化其他分区头部条目并覆写密文残留（不可逆）。
+pub fn op_duress_scrub(
+    shared: SharedVault,
+    mut confirm_password: String,
+    key_file: Option<String>,
+) -> BusyOp {
+    spawn_busy(
+        OpKind::DuressScrub,
+        "正在物理清理其他分区",
+        move |tx| {
+            let result = (|| -> Result<OpPayload, String> {
+                let key_data = crate::commands::load_key_file(&key_file)?;
+                let done = (|| -> Result<u64, String> {
+                    let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    let vault = guard.as_mut().ok_or("保险柜未打开")?;
+                    let fk = crate::commands::session_file_key_response(vault)?;
+                    let fk_bytes = fk.as_ref().map(|z| **z);
+                    vault
+                        .verify_current_password(
+                            &confirm_password,
+                            key_data.as_deref(),
+                            fk_bytes.as_ref(),
+                        )
+                        .map_err(|_| "当前分区密码不正确，未执行清理".to_string())?;
+                    let last = std::cell::Cell::new(
+                        std::time::Instant::now() - std::time::Duration::from_millis(200),
+                    );
+                    vault
+                        .scrub_other_partitions_data(Some(&|done: u64, total: u64| {
+                            if last.get().elapsed() >= std::time::Duration::from_millis(100) {
+                                last.set(std::time::Instant::now());
+                                let _ = tx.send(OpMsg::Progress(done as usize, total as usize));
+                            }
+                        }))
+                        .map_err(|e| vault_err(&e))
+                })();
+                if let Some(mut kd) = key_data {
+                    kd.zeroize();
+                }
+                done.map(|n| {
+                    OpPayload::Summary(format!(
+                        "已物理清理 {} 个其他分区的头部与密文残留（不可恢复）",
+                        n
+                    ))
+                })
+            })();
+            confirm_password.zeroize();
+            let _ = tx.send(OpMsg::Finished(result));
+        },
+    )
+}
+
+/// 3.2.1：音视频流式预览 —— 签发会话令牌、启动本地流代理并交给系统播放器。
+/// 不经过 `op_preview` 的 64 MiB 整文件读取上限，支持 v6 大文件按需解密。
+pub fn op_media_preview(shared: SharedVault, vpath: String) -> BusyOp {
+    spawn_busy(OpKind::MediaPreview, "正在启动媒体预览", move |tx| {
+        let result = (|| -> Result<OpPayload, String> {
+            let port = media_proxy::ensure_started(shared.clone())?;
+            let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+            let vault = guard.as_ref().ok_or("保险柜未打开")?;
+            let token = crate::commands::media::issue_media_token(vault, &vpath)?;
+            let ext = vpath.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD
+                .encode(vpath.as_bytes())
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string();
+            let url = format!("http://127.0.0.1:{}/{}/{}.{}", port, token, b64, ext);
+            crate::platform::open_local_media_url(&url)?;
+            Ok(OpPayload::MediaUrl)
+        })();
+        let _ = tx.send(OpMsg::Finished(result));
     })
 }
 
@@ -1418,15 +1695,84 @@ fn install_cjk_fonts(ctx: egui::Context) {
     log::warn!("未找到系统 CJK 字体，备用界面中文可能显示为方块");
 }
 
+// ───────────────── 平台安全加固 ─────────────────
+
+/// 紧急关柜（系统锁屏 / 睡眠 / 注销 / 系统级空闲触发）：
+/// 停止剪贴板保护、清理会话内文件密钥与媒体令牌、落盘审计并清零密钥，
+/// 再通知 UI 线程回到解锁页。可在任意后台线程调用，不阻塞渲染。
+pub fn emergency_lock(shared: &SharedVault, force_lock_tx: &Sender<()>) {
+    {
+        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = guard.as_mut() {
+            v.close();
+        }
+        *guard = None;
+    }
+    crate::clipboard_guard::stop();
+    crate::commands::clear_session_file_key_response();
+    media_proxy::stop();
+    crate::commands::media::clear_media_tokens();
+    let _ = force_lock_tx.send(());
+}
+
+/// 安装备用 GUI 的平台安全加固：系统事件自动关柜 + 系统级空闲看门狗。
+/// 防截屏与剪贴板保护分别在窗口创建 / 开柜成功时启用（见 `run` 与 `app.rs`）。
+fn install_platform_guards(shared: SharedVault, force_lock_tx: Sender<()>) {
+    #[cfg(windows)]
+    {
+        let lock_cb = {
+            let shared = shared.clone();
+            let tx = force_lock_tx.clone();
+            Arc::new(move || emergency_lock(&shared, &tx))
+        };
+        crate::system_events::spawn_with_lock(lock_cb);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = &force_lock_tx;
+    }
+    // 系统级空闲看门狗：GetLastInputInfo 在 WebView/窗口消息节流时仍可靠，
+    // 与前端帧内 track_activity 形成双层防护。
+    std::thread::Builder::new()
+        .name("gui-idle-watchdog".into())
+        .spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let open = shared.lock().map(|g| g.is_some()).unwrap_or(false);
+            if !open {
+                continue;
+            }
+            let minutes = crate::settings::load_active()
+                .map(|(_, s)| s.autolock_minutes)
+                .unwrap_or(2);
+            if minutes == 0 {
+                continue; // 用户显式禁用自动锁定
+            }
+            if crate::platform::last_input_idle_ms() >= minutes as u64 * 60 * 1000 {
+                emergency_lock(&shared, &force_lock_tx);
+            }
+        })
+        .map_err(|e| log::warn!("备用界面空闲看门狗启动失败: {:?}", e))
+        .ok();
+}
+
 // ───────────────── 入口 ─────────────────
 
 /// 启动备用 GUI（阻塞至窗口关闭）。
 /// `launch_vault`：命令行传入的 .lyt 路径（双击关联 / --gui <路径>），直达解锁页。
-pub fn run(launch_vault: Option<String>) -> Result<(), String> {
+pub fn run(
+    launch_vault: Option<String>,
+    forwarded_vault_rx: mpsc::Receiver<String>,
+) -> Result<(), String> {
+    let initial = crate::settings::load_active().map(|(_, s)| s);
+    let (init_w, init_h) = match &initial {
+        Some(s) => (s.window_width as f32, s.window_height as f32),
+        None => (1024.0, 660.0),
+    };
+    let anti_screenshot = initial.as_ref().map(|s| s.anti_screenshot).unwrap_or(true);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LynVault")
-            .with_inner_size([1024.0, 660.0])
+            .with_inner_size([init_w, init_h])
             .with_min_inner_size([720.0, 460.0])
             // 3.1.1：与原版一致的无边框窗口 —— 标题栏与窗口按钮由 egui 自绘
             .with_decorations(false)
@@ -1438,10 +1784,38 @@ pub fn run(launch_vault: Option<String>) -> Result<(), String> {
         options,
         // eframe 0.29 起 AppCreator 返回 Result<Box<dyn App>, _>
         Box::new(move |cc| {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::HasWindowHandle;
+                if let Ok(handle) = cc.window_handle() {
+                    if let raw_window_handle::RawWindowHandle::Win32(wh) = handle.as_raw() {
+                        crate::platform::set_main_hwnd(windows::Win32::Foundation::HWND(
+                            wh.hwnd.get(),
+                        ));
+                        let applied = crate::platform::apply_anti_screenshot(anti_screenshot);
+                        if anti_screenshot && !applied {
+                            log::warn!("备用界面防截屏保护未生效（系统不支持或窗口句柄异常）");
+                        }
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = anti_screenshot;
+            }
             install_cjk_fonts(cc.egui_ctx.clone());
             // 与 ui/styles.css（theme-blue）对齐的配色 / 圆角 / 字号 / 控件视觉
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(app::LynVaultApp::new(cc, launch_vault)))
+            let shared: SharedVault = Arc::new(Mutex::new(None));
+            let (force_lock_tx, force_lock_rx) = mpsc::channel();
+            install_platform_guards(shared.clone(), force_lock_tx);
+            Ok(Box::new(app::LynVaultApp::new(
+                cc,
+                launch_vault,
+                shared,
+                force_lock_rx,
+                forwarded_vault_rx,
+            )))
         }),
     )
     .map_err(|e| e.to_string())

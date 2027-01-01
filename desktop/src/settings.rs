@@ -10,11 +10,13 @@
 //! - 位置二选一，由用户在设置界面显式启用：
 //!   - **便携模式**：exe 同目录（settings.json 跟随 exe，适配 U 盘）；
 //!   - **固定安装**：%APPDATA%\LynVault（适配 Program Files 等只读安装位置）；
-//! - 启动时 exe 目录优先、其次用户目录；两处都没有 = 未启用持久化（全部用默认值）；
+//! - 启动时 exe 目录优先、其次用户目录；两处都没有 = 未启用持久化（使用默认值，
+//!   但允许进程内会话设置即时生效，不写盘、重启即回默认）；
 //! - 同时存在两处配置时 exe 目录优先（界面会显示当前生效路径，避免歧义）。
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use crate::config_codec::{self, Decoded, Mode};
 
@@ -355,9 +357,49 @@ pub fn delete_active() -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// 3.2.1：未启用持久化时的进程内会话设置 —— 打开设置即可直接调整并即时生效，
+/// 不写盘、不留配置文件、重启回到默认值；与「配置持久化」显式启用互斥。
+static SESSION: Mutex<Option<Settings>> = Mutex::new(None);
+
+/// 读取当前会话设置（未启用持久化时有效）
+pub fn session_settings() -> Option<Settings> {
+    match SESSION.lock() {
+        Ok(g) => g.clone(),
+        Err(p) => p.into_inner().clone(),
+    }
+}
+
+/// 设置进程内会话设置（sanitized 后生效）
+pub fn set_session_settings(s: Settings) {
+    let s = s.sanitized();
+    match SESSION.lock() {
+        Ok(mut g) => *g = Some(s),
+        Err(p) => *p.into_inner() = Some(s),
+    }
+}
+
+/// 清空进程内会话设置（启用 / 关闭持久化时复位）
+pub fn clear_session_settings() {
+    match SESSION.lock() {
+        Ok(mut g) => *g = None,
+        Err(p) => *p.into_inner() = None,
+    }
+}
+
+/// 当前生效设置：磁盘配置优先，其次进程内会话设置，最后默认值
+pub fn load_effective() -> Settings {
+    load_active()
+        .map(|(_, s)| s)
+        .or_else(session_settings)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // SESSION 是进程内全局态：并行测试会互相 clear，需串行化
+    static SESSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn sanitize_clamps_and_defaults() {
@@ -387,5 +429,44 @@ mod tests {
         assert_eq!(back.theme, "vivid");
         assert_eq!(back.window_width, 1024.0);
         assert_eq!(back.window_height, 675.0);
+    }
+
+    #[test]
+    fn session_settings_are_sanitized_and_clearable() {
+        let _guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_session_settings();
+        assert!(session_settings().is_none());
+        let s = Settings {
+            autolock_minutes: 999, // 越界 → sanitized 收敛到 240
+            anti_screenshot: false,
+            ..Default::default()
+        };
+        set_session_settings(s);
+        let got = session_settings().unwrap();
+        assert_eq!(got.autolock_minutes, 240);
+        assert!(!got.anti_screenshot);
+        clear_session_settings();
+        assert!(session_settings().is_none());
+    }
+
+    #[test]
+    fn load_effective_prefers_disk_then_session_then_default() {
+        let _guard = SESSION_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_session_settings();
+        let disk = load_active().map(|(_, s)| s);
+        let s = Settings {
+            autolock_minutes: 33,
+            ..Default::default()
+        };
+        set_session_settings(s);
+        assert_eq!(
+            load_effective().autolock_minutes,
+            disk.as_ref().map(|d| d.autolock_minutes).unwrap_or(33)
+        );
+        clear_session_settings();
+        assert_eq!(
+            load_effective().autolock_minutes,
+            disk.as_ref().map(|d| d.autolock_minutes).unwrap_or(2)
+        );
     }
 }

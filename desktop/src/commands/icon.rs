@@ -42,7 +42,7 @@ pub async fn get_file_icon(ext: String) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn read_windows_file_icon(ext: &str) -> Result<String, String> {
+pub(crate) fn read_windows_file_icon(ext: &str) -> Result<String, String> {
     // 注：HICON/DestroyIcon/DeleteDC/HDC 在模块级导入（IconGuard/DcGuard 需要），
     // 此处只导入本函数内使用的项。
     use base64::{engine::general_purpose::STANDARD, Engine};

@@ -28,8 +28,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::commands::AppState;
 
-/// 3.2.0：去掉 AppHandle —— 只持有共享 AppState（关柜所需）与自写事件队列。
-static APP: Mutex<Option<Arc<AppState>>> = Mutex::new(None);
+/// 关柜回调 —— 主界面与备用 GUI 各自传入自己的关柜流程（不依赖 AppState）
+type LockCallback = Arc<dyn Fn() + Send + Sync>;
+static APP: Mutex<Option<LockCallback>> = Mutex::new(None);
 /// 2.8.1：in-flight 合并标志 —— 快速锁屏/解锁、事件风暴（多个事件排队）时
 /// 旧实现会并发派生多个关闭线程，每个都 emit 一次 vault-locked，
 /// 前端重复跑启动扫描
@@ -39,6 +40,13 @@ static CLASS_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 
 /// 启动监听线程（仅 Windows；主窗口创建成功后调用一次）
 pub fn spawn(state: Arc<AppState>) {
+    spawn_with_lock(Arc::new(move || {
+        let _ = crate::commands::system_lock_vault(&state);
+    }));
+}
+
+/// 3.2.1：以自定义关柜回调启动监听（备用 GUI 路径复用同一套系统事件防护）。
+pub fn spawn_with_lock(lock: LockCallback) {
     {
         // 2.8.2：锁中毒恢复（旧实现 if let Ok 静默跳过 → APP 永久 None，
         // 之后所有事件空转，自动关柜整体失效）
@@ -46,7 +54,7 @@ pub fn spawn(state: Arc<AppState>) {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = Some(state);
+        *guard = Some(lock);
     }
     std::thread::Builder::new()
         .name("system-events".into())
@@ -72,13 +80,13 @@ fn trigger_lock() {
         };
         guard.clone()
     };
-    if let Some(state) = app {
+    if let Some(lock) = app {
         std::thread::spawn(move || {
             // 2.8.2：catch_unwind 保证 LOCK_IN_FLIGHT 无论成败都复位 ——
             // 旧实现线程 panic（WinRT / emit）后标志永久卡 true，
             // 本会话后续所有锁屏/睡眠自动关柜静默失效
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = crate::commands::system_lock_vault(&state);
+                lock();
             }));
             if result.is_err() {
                 log::warn!("系统事件触发的关柜线程 panic（已恢复）");

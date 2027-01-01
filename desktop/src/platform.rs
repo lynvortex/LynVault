@@ -17,6 +17,24 @@ pub fn set_main_hwnd(hwnd: windows::Win32::Foundation::HWND) {
     MAIN_HWND.store(hwnd.0, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// 把已登记的主窗口带到前台（备用 GUI 模式下接收 .lyt 转发时使用）。
+pub fn focus_main_window() {
+    #[cfg(windows)]
+    {
+        let raw = MAIN_HWND.load(std::sync::atomic::Ordering::SeqCst);
+        if raw != 0 {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, ShowWindow, SW_RESTORE,
+            };
+            let hwnd = windows::Win32::Foundation::HWND(raw);
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
 /// 从设置启用/关闭防截屏。返回值语义与 2.8.1 一致：
 /// 「请求的保护状态是否实际生效」。未创建窗口 / 非 Windows → false。
 pub fn apply_anti_screenshot(enable: bool) -> bool {
@@ -129,6 +147,89 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// 打开备用 GUI 本地媒体流 URL（严格限制为本进程回环地址 + 令牌 + b64url + 扩展名）。
+/// 与 `open_external_url` 的外部链接白名单分开，避免媒体 URL 被误拒。
+pub fn open_local_media_url(url: &str) -> Result<(), String> {
+    const PREFIX: &str = "http://127.0.0.1:";
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("媒体地址格式无效".into());
+    }
+    let rest = url.strip_prefix(PREFIX).ok_or("无效的本地媒体地址")?;
+    let (port, path) = rest.split_once('/').ok_or("无效的本地媒体地址")?;
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("无效的本地媒体端口".into());
+    }
+    let port_num: u16 = port.parse().map_err(|_| "无效的本地媒体端口")?;
+    if port_num == 0 {
+        return Err("无效的本地媒体端口".into());
+    }
+    let (token, tail) = path.split_once('/').ok_or("无效的本地媒体路径")?;
+    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("无效的媒体令牌".into());
+    }
+    let (b64, ext) = tail.rsplit_once('.').ok_or("缺少媒体扩展名")?;
+    if b64.is_empty()
+        || !b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("无效的媒体路径".into());
+    }
+    if !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "m4v"
+            | "webm"
+            | "mkv"
+            | "mov"
+            | "mp3"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "wav"
+            | "flac"
+            | "m4a"
+            | "aac"
+    ) {
+        return Err("不支持的媒体扩展名".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        let r = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (r.0 as isize) <= 32 {
+            return Err("无法启动系统播放器（未找到关联的播放程序）".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("无法启动系统播放器: {}", e))?;
+        Ok(())
+    }
+}
+
 /// 解析启动检测允许的四个目录占位符（白名单语义与 Tauri 路径 API 一致）。
 pub fn known_dir(tag: &str) -> Option<PathBuf> {
     match tag {
@@ -222,4 +323,37 @@ pub fn webview2_missing_message(err: &str) -> String {
          也可检查：设置 → 应用 → 已安装的应用 中是否存在 Microsoft Edge WebView2 Runtime。",
         err
     )
+}
+
+/// 系统级空闲毫秒数（距最后一次键鼠输入），主界面与备用 GUI 的空闲看门狗共用。
+/// 3.0.0（L-5 审计修复）：GetTickCount → GetTickCount64 —— 32 位 tick 在系统
+/// 连续运行 49.7 天后回绕，回绕点附近 `saturating_sub` 会算出接近 u32::MAX 的
+/// 假空闲时长，触发用户正在使用时的误关柜（每 49.7 天一次、持续约 2 分钟窗口）。
+/// GetTickCount64 的 64 位时基在实用时间内不回绕；dwTime（32 位）与 64 位
+/// 现值的差按 u32 回绕语义正确折算。
+pub fn last_input_idle_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetTickCount64;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        unsafe {
+            let mut info = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                dwTime: 0,
+            };
+            if GetLastInputInfo(&mut info).as_bool() {
+                // dwTime 是 32 位时基：先取模对齐到同一回绕窗口再作差（u32 减法
+                // 的回绕语义天然正确，结果落在 0..2^32 毫秒 ≈ 49.7 天内 ——
+                // 真实空闲不可能超过它，误判方向只会是「已回绕的新输入」→ 0 附近）
+                let now32 = (GetTickCount64() & 0xFFFF_FFFF) as u32;
+                now32.wrapping_sub(info.dwTime) as u64
+            } else {
+                0 // 查询失败不触发锁定（前端定时器仍在）
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }

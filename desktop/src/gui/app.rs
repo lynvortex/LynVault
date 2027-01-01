@@ -4,20 +4,21 @@
 // 所有 vault 操作走 gui::op_*（后台线程 + channel 回传），UI 线程每帧轮询，
 // 渲染永不阻塞。长任务期间工具栏禁用（busy），模态框期间全局入口禁用（modal）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::mpsc;
 use std::sync::mpsc::TryRecvError;
-use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::theme;
 use super::{
-    human_size, op_add_partition, op_audit, op_change_password, op_close, op_create, op_defragment,
-    op_delete, op_destroy, op_extract, op_extract_all, op_file_key_set, op_file_key_status,
-    op_import_files, op_import_folder, op_list, op_list_folders, op_list_partitions, op_lock_info,
-    op_move, op_new_folder, op_open, op_preview, op_remove_partition, op_rename, op_save_text,
-    op_search, op_settings_load, op_settings_save, op_verify, scan_candidate_dirs, scan_vaults_in,
-    AuditRow, BusyOp, Item, OpKind, OpMsg, OpPayload, PartitionRow, PreviewData, ScannedVault,
-    SharedVault,
+    human_size, is_media_ext, op_add_partition, op_audit, op_change_password, op_close, op_create,
+    op_defragment, op_delete, op_destroy, op_duress_clear_mark, op_duress_rehearsal,
+    op_duress_scrub, op_duress_set_mark, op_duress_status, op_extract, op_extract_all,
+    op_file_key_set, op_file_key_status, op_import_files, op_import_folder, op_list,
+    op_list_folders, op_list_partitions, op_lock_info, op_media_preview, op_move, op_new_folder,
+    op_open, op_preview, op_remove_partition, op_rename, op_save_text, op_search, op_settings_load,
+    op_settings_save, op_verify, scan_candidate_dirs, scan_vaults_in, AuditRow, BusyOp, Item,
+    OpKind, OpMsg, OpPayload, PartitionRow, PreviewData, ScannedVault, SharedVault,
 };
 
 // ───────────────── 界面状态 ─────────────────
@@ -33,6 +34,8 @@ enum PreviewKind {
     Image {
         handle: Option<egui::TextureHandle>,
         size: [usize; 2],
+        /// 滚轮 / 缩放手势倍率（1.0 = 按窗口宽度自适应）
+        zoom: f32,
     },
     Text {
         editing: bool,
@@ -77,6 +80,10 @@ enum Modal {
     ConfirmDestroy {
         stage: u8,
     },
+    /// 胁迫物理清理为两步确认（stage 1 → 2 才真正执行）
+    ConfirmDuressScrub {
+        stage: u8,
+    },
     /// 移动选中项到目标目录（dest 可编辑，folders 来自全库列表）
     MoveTo {
         vpaths: Vec<String>,
@@ -84,9 +91,18 @@ enum Modal {
     },
 }
 
+/// 从工具栏直达管理窗口时定位的分组
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdminSection {
+    Password,
+    FileKey,
+    Duress,
+}
+
 /// 保险柜管理窗口状态（口令仅存内存，关闭窗口即丢弃）
 struct AdminUi {
     open: bool,
+    focus: Option<AdminSection>,
     partitions: Vec<PartitionRow>,
     // 修改密码
     cur_pw: String,
@@ -96,6 +112,7 @@ struct AdminUi {
     // 添加分区
     new_alias: String,
     new_alias_pw: String,
+    new_alias_keyfile: Option<String>,
     // 文件密钥二因子
     fk: Option<(bool, bool)>,
     fk_requested: bool,
@@ -103,14 +120,37 @@ struct AdminUi {
     fk_file: Option<String>,
     /// 体检结果：是否通过 + 文案
     verify: Option<(bool, String)>,
+    // 3.2.1：胁迫密码（口令仅存内存，关闭窗口即清零）
+    duress_status: Option<(bool, Option<String>, Vec<String>)>,
+    duress_alias: String,
+    duress_pw: String,
+    duress_keyfile: Option<String>,
+    duress_drill_pw: String,
+    duress_drill_keyfile: Option<String>,
+    duress_scrub_pw: String,
     error: Option<String>,
     notice: Option<String>,
+}
+
+impl Drop for AdminUi {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.cur_pw.zeroize();
+        self.new_pw.zeroize();
+        self.new_pw2.zeroize();
+        self.new_alias_pw.zeroize();
+        self.fk_pw.zeroize();
+        self.duress_pw.zeroize();
+        self.duress_drill_pw.zeroize();
+        self.duress_scrub_pw.zeroize();
+    }
 }
 
 impl AdminUi {
     fn new() -> Self {
         Self {
             open: true,
+            focus: None,
             partitions: Vec::new(),
             cur_pw: String::new(),
             new_pw: String::new(),
@@ -118,14 +158,28 @@ impl AdminUi {
             keyfile: None,
             new_alias: String::new(),
             new_alias_pw: String::new(),
+            new_alias_keyfile: None,
             fk: None,
             fk_requested: false,
             fk_pw: String::new(),
             fk_file: None,
             verify: None,
+            duress_status: None,
+            duress_alias: String::new(),
+            duress_pw: String::new(),
+            duress_keyfile: None,
+            duress_drill_pw: String::new(),
+            duress_drill_keyfile: None,
+            duress_scrub_pw: String::new(),
             error: None,
             notice: None,
         }
+    }
+
+    fn focused(section: AdminSection) -> Self {
+        let mut ui = Self::new();
+        ui.focus = Some(section);
+        ui
     }
 }
 
@@ -133,6 +187,9 @@ impl AdminUi {
 struct SettingsUi {
     open: bool,
     autolock: u32,
+    anti_screenshot: bool,
+    window_width: u32,
+    window_height: u32,
     enabled: bool,
     location: Option<String>,
     loaded: bool,
@@ -146,6 +203,9 @@ impl SettingsUi {
         Self {
             open: true,
             autolock: 2,
+            anti_screenshot: true,
+            window_width: 1024,
+            window_height: 675,
             enabled: false,
             location: None,
             loaded: false,
@@ -219,16 +279,32 @@ pub struct LynVaultApp {
     /// 在 update 里拦截 close_requested：先安全关柜（审计落盘 + 密钥清零）
     /// 再主动发送 Close 命令放行退出
     close_confirmed: bool,
+    /// 平台安全加固（锁屏 / 睡眠 / 系统级空闲）触发的关柜通知
+    force_lock_rx: mpsc::Receiver<()>,
+    /// 双击 .lyt 由单实例通道转发来的打开路径
+    forwarded_vault_rx: mpsc::Receiver<String>,
+    /// 拖放的文件 / 文件夹待导入队列（bool = 是否为文件夹）
+    pending_drops: VecDeque<(bool, String)>,
+    /// 系统文件图标缓存（按扩展名；None 表示无图标，避免重复查询）
+    icon_cache: HashMap<String, Option<egui::TextureHandle>>,
+    /// 空闲自动锁定前需先保存未保存的文本编辑
+    lock_after_save: bool,
 }
 
 impl LynVaultApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>, launch_vault: Option<String>) -> Self {
+    pub fn new(
+        _cc: &eframe::CreationContext<'_>,
+        launch_vault: Option<String>,
+        shared: SharedVault,
+        force_lock_rx: mpsc::Receiver<()>,
+        forwarded_vault_rx: mpsc::Receiver<String>,
+    ) -> Self {
         // 空闲锁定时长：与主界面同一份设置（未启用持久化 → 默认 2 分钟）
         let autolock_minutes = crate::settings::load_active()
             .map(|(_, s)| s.autolock_minutes as u64)
             .unwrap_or(2);
         let mut app = Self {
-            shared: Arc::new(Mutex::new(None)),
+            shared,
             screen: Screen::Launcher,
             scan_rx: None,
             scanned: Vec::new(),
@@ -264,6 +340,11 @@ impl LynVaultApp {
             autolock_minutes,
             last_active: Instant::now(),
             close_confirmed: false,
+            force_lock_rx,
+            forwarded_vault_rx,
+            pending_drops: VecDeque::new(),
+            icon_cache: HashMap::new(),
+            lock_after_save: false,
         };
         if app.launch_pending.is_some() {
             app.consume_launch_target();
@@ -366,6 +447,45 @@ impl LynVaultApp {
 
     // ───────────────── 每帧驱动 ─────────────────
 
+    /// 平台安全加固（锁屏 / 睡眠 / 系统级空闲）已由后台线程完成关柜，
+    /// 这里把 UI 状态同步回启动扫描页，避免残留明文预览或编辑缓冲。
+    fn poll_force_lock(&mut self) {
+        let mut triggered = false;
+        while matches!(self.force_lock_rx.try_recv(), Ok(())) {
+            triggered = true;
+        }
+        if !triggered {
+            return;
+        }
+        self.busy = None;
+        self.progress = None;
+        self.bytes_progress = None;
+        self.preview = None;
+        self.modal = None;
+        self.admin = None;
+        self.audit = None;
+        self.settings = None;
+        self.selected.clear();
+        self.items.clear();
+        self.vault_title.clear();
+        self.screen = Screen::Launcher;
+        self.status = "保险柜已自动锁定".into();
+        self.start_scan();
+    }
+
+    /// 单实例转发来的 .lyt 路径（双击文件关联且已有 --gui 实例运行时）
+    fn poll_forwarded_vault(&mut self) {
+        let Some(path) = self.forwarded_vault_rx.try_recv().ok() else {
+            return;
+        };
+        if self.vault_is_open() || self.busy.is_some() {
+            self.status = "已有操作进行中，请先关闭当前保险柜再打开转发的文件".into();
+            return;
+        }
+        self.goto_unlock(path, false);
+        self.status = "已接收双击打开的保险柜文件".into();
+    }
+
     fn track_activity(&mut self, ctx: &egui::Context) {
         let active = ctx.input(|i| !i.raw.events.is_empty());
         if active {
@@ -381,20 +501,38 @@ impl LynVaultApp {
             return;
         }
         if self.last_active.elapsed() >= Duration::from_secs(self.autolock_minutes * 60) {
-            // 与主界面同策略：未点「保存」的编辑缓冲直接丢弃（保险柜内容
-            // 仍是旧版本，不存在半写损坏）；预览与模态全部关闭
-            self.preview = None;
-            self.modal = None;
-            self.admin = None;
-            self.audit = None;
-            self.selected.clear();
-            self.busy = Some(op_close(self.shared.clone()));
-            self.status = format!("空闲超过 {} 分钟，保险柜已自动关闭", self.autolock_minutes);
-            self.screen = Screen::Launcher;
-            self.vault_title.clear();
-            self.items.clear();
-            self.start_scan();
+            // 3.2.1：与主界面一致 —— 有未保存的文本编辑时先加密保存，再关柜
+            let dirty_edit = self.preview.as_ref().and_then(|p| match &p.kind {
+                PreviewKind::Text {
+                    editable, dirty, ..
+                } if *editable && *dirty => Some((p.vpath.clone(), p.text.clone())),
+                _ => None,
+            });
+            if let Some((vpath, content)) = dirty_edit {
+                self.lock_after_save = true;
+                self.busy = Some(op_save_text(self.shared.clone(), vpath, content));
+                self.progress = None;
+                self.bytes_progress = None;
+                self.status = "空闲超时：正在保存未保存的编辑并关闭保险柜…".into();
+                return;
+            }
+            self.finish_autolock();
         }
+    }
+
+    /// 完成自动关柜：关闭预览与模态，执行安全关闭并回到启动扫描页。
+    fn finish_autolock(&mut self) {
+        self.preview = None;
+        self.modal = None;
+        self.admin = None;
+        self.audit = None;
+        self.selected.clear();
+        self.busy = Some(op_close(self.shared.clone()));
+        self.status = format!("空闲超过 {} 分钟，保险柜已自动关闭", self.autolock_minutes);
+        self.screen = Screen::Launcher;
+        self.vault_title.clear();
+        self.items.clear();
+        self.start_scan();
     }
 
     fn poll_busy(&mut self, ctx: &egui::Context) {
@@ -491,6 +629,11 @@ impl LynVaultApp {
                         | OpKind::FileKeyEnable
                         | OpKind::FileKeyDisable
                         | OpKind::FileKeyStatus
+                        | OpKind::DuressStatus
+                        | OpKind::DuressSetMark
+                        | OpKind::DuressClearMark
+                        | OpKind::DuressRehearsal
+                        | OpKind::DuressScrub
                 ) {
                     if let Some(a) = &mut self.admin {
                         a.error = Some(self.status.clone());
@@ -501,6 +644,13 @@ impl LynVaultApp {
                         s.loaded = true;
                         s.error = Some(self.status.clone());
                     }
+                }
+                if kind == OpKind::SaveText && self.lock_after_save {
+                    self.lock_after_save = false;
+                    self.status = format!(
+                        "自动锁定前保存编辑失败：{}，已取消关柜以防丢失",
+                        self.status
+                    );
                 }
             }
             Ok(OpPayload::Summary(s)) => {
@@ -544,6 +694,10 @@ impl LynVaultApp {
                     | OpKind::Extract => self.refresh(),
                     OpKind::SaveText => {
                         // 编辑基线已在窗口内更新（dirty=false），无需刷新列表
+                        if self.lock_after_save {
+                            self.lock_after_save = false;
+                            self.finish_autolock();
+                        }
                     }
                     OpKind::ChangePassword => {
                         if let Some(a) = &mut self.admin {
@@ -602,6 +756,23 @@ impl LynVaultApp {
                         self.progress = None;
                         self.bytes_progress = None;
                     }
+                    OpKind::DuressSetMark
+                    | OpKind::DuressClearMark
+                    | OpKind::DuressRehearsal
+                    | OpKind::DuressScrub => {
+                        let msg = self.status.clone();
+                        if let Some(a) = &mut self.admin {
+                            a.error = None;
+                            a.notice = Some(msg);
+                            use zeroize::Zeroize;
+                            a.duress_pw.zeroize();
+                            a.duress_drill_pw.zeroize();
+                            a.duress_scrub_pw.zeroize();
+                        }
+                        self.busy = Some(op_duress_status(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
                     _ => {}
                 }
             }
@@ -639,14 +810,48 @@ impl LynVaultApp {
             }
             Ok(OpPayload::Settings(v)) => {
                 self.autolock_minutes = v.autolock_minutes as u64;
+                let anti_applied = crate::platform::apply_anti_screenshot(v.anti_screenshot);
+                if kind == OpKind::SettingsSave {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(
+                        v.window_width as f32,
+                        v.window_height as f32,
+                    )));
+                }
                 if let Some(s) = &mut self.settings {
                     s.autolock = v.autolock_minutes;
+                    s.anti_screenshot = v.anti_screenshot;
+                    s.window_width = v.window_width;
+                    s.window_height = v.window_height;
                     s.enabled = v.enabled;
                     s.location = v.location;
                     s.loaded = true;
-                    s.notice = Some("设置已保存".into());
+                    s.notice = if kind == OpKind::SettingsSave && v.anti_screenshot && !anti_applied
+                    {
+                        Some("设置已保存，但当前系统不支持防截屏保护".into())
+                    } else {
+                        Some("设置已保存".into())
+                    };
                     s.error = None;
                 }
+            }
+            Ok(OpPayload::DuressStatus {
+                marked,
+                active,
+                partitions,
+            }) => {
+                if let Some(a) = &mut self.admin {
+                    if a.duress_alias.is_empty()
+                        || a.duress_alias == active.as_deref().unwrap_or("")
+                    {
+                        a.duress_alias = active.clone().unwrap_or_default();
+                    }
+                    a.duress_status = Some((marked, active, partitions));
+                }
+            }
+            Ok(OpPayload::MediaUrl) => {
+                self.pending_preview_vpath = None;
+                self.status =
+                    "已用系统播放器打开（按需流式解密，明文不落盘；关闭保险柜即中断）".into();
             }
             Ok(OpPayload::Verify { total, broken }) => {
                 let (ok, msg) = if broken == 0 {
@@ -698,6 +903,7 @@ impl LynVaultApp {
                         kind: PreviewKind::Image {
                             handle: Some(handle),
                             size,
+                            zoom: 1.0,
                         },
                     });
                     self.status.clear();
@@ -776,16 +982,41 @@ impl LynVaultApp {
                 return;
             }
         }
-        // 主界面：当作批量导入
+        // 3.2.1：按目录 / 文件分类入队，文件夹走 op_import_folder（与主界面一致）
         if self.screen == Screen::Main && self.vault_is_open() {
-            self.busy = Some(op_import_files(
-                self.shared.clone(),
-                self.cwd.clone(),
-                paths,
-            ));
-            self.progress = None;
-            self.bytes_progress = None;
+            for p in paths {
+                let is_dir = std::path::Path::new(&p).is_dir();
+                self.pending_drops.push_back((is_dir, p));
+            }
+            self.pump_drops();
         }
+    }
+
+    /// 顺序消费拖放队列：文件夹逐个导入，连续文件合并为一次批量导入
+    fn pump_drops(&mut self) {
+        if self.busy.is_some() || self.pending_drops.is_empty() {
+            return;
+        }
+        if self.screen != Screen::Main || !self.vault_is_open() {
+            self.pending_drops.clear();
+            return;
+        }
+        let Some((is_dir, first)) = self.pending_drops.pop_front() else {
+            return;
+        };
+        self.busy = Some(if is_dir {
+            op_import_folder(self.shared.clone(), self.cwd.clone(), first)
+        } else {
+            let mut files = vec![first];
+            while matches!(self.pending_drops.front(), Some((false, _))) {
+                if let Some((false, p)) = self.pending_drops.pop_front() {
+                    files.push(p);
+                }
+            }
+            op_import_files(self.shared.clone(), self.cwd.clone(), files)
+        });
+        self.progress = None;
+        self.bytes_progress = None;
     }
 
     // ───────────────── 渲染 ─────────────────
@@ -826,24 +1057,24 @@ impl LynVaultApp {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new("LynVault")
-                            .size(12.0)
+                            .size(14.0)
                             .strong()
                             .color(theme::BRAND),
                     );
                     ui.label(
                         egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                            .size(10.0)
+                            .size(10.5)
                             .color(theme::MUTED_LIGHT),
                     );
                     if !self.vault_title.is_empty() {
                         ui.label(
                             egui::RichText::new("·")
-                                .size(10.0)
+                                .size(11.0)
                                 .color(theme::MUTED_LIGHT),
                         );
                         ui.label(
                             egui::RichText::new(&self.vault_title)
-                                .size(11.0)
+                                .size(12.0)
                                 .color(theme::MUTED),
                         );
                     }
@@ -860,6 +1091,14 @@ impl LynVaultApp {
                         }
                     });
                 });
+                let line = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(line.left(), line.bottom() - 1.0),
+                        egui::pos2(line.right(), line.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(1.0, theme::SEP),
+                );
             });
     }
 
@@ -872,6 +1111,14 @@ impl LynVaultApp {
                     .inner_margin(egui::Margin::symmetric(14.0, 6.0)),
             )
             .show(ctx, |ui| {
+                let line = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(line.left(), line.top()),
+                        egui::pos2(line.right(), line.top()),
+                    ],
+                    egui::Stroke::new(1.0, theme::SEP),
+                );
                 ui.horizontal(|ui| {
                     if self.busy.is_some() {
                         ui.spinner();
@@ -935,21 +1182,22 @@ impl LynVaultApp {
     }
 
     fn show_launcher(&mut self, ui: &mut egui::Ui) {
-        theme::centered_card(ui, 560.0, 476.0, |ui| {
+        theme::centered_card(ui, 580.0, 300.0, |ui| {
             ui.label(
-                egui::RichText::new("🔐  检测到附近的保险柜")
-                    .size(16.0)
+                egui::RichText::new("检测到附近的保险柜")
+                    .size(19.0)
                     .strong()
                     .color(theme::INK),
             );
+            ui.add_space(2.0);
             ui.label(
                 egui::RichText::new("选择保险柜打开，或新建一个。也可以把 .lyt 文件拖入本窗口。")
-                    .size(11.5)
+                    .size(12.5)
                     .color(theme::MUTED),
             );
-            ui.add_space(10.0);
+            ui.add_space(16.0);
 
-            let footer = 50.0;
+            let footer = 62.0;
             let list_h = (ui.available_height() - footer).max(90.0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -989,7 +1237,16 @@ impl LynVaultApp {
                     }
                 });
 
-            ui.add_space(8.0);
+            ui.add_space(10.0);
+            let sep = ui.available_rect_before_wrap();
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sep.left(), sep.top() + 6.0),
+                    egui::pos2(sep.right(), sep.top() + 6.0),
+                ],
+                egui::Stroke::new(1.0, theme::SEP),
+            );
+            ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let idle = self.idle();
                 if theme::primary_button(ui, "新建保险柜", idle).clicked() {
@@ -1001,6 +1258,7 @@ impl LynVaultApp {
                         self.goto_unlock(p.to_string_lossy().into_owned(), true);
                     }
                 }
+                ui.add_space(8.0);
                 if ui
                     .add_enabled(idle, egui::Button::new("打开其他保险柜"))
                     .clicked()
@@ -1012,6 +1270,7 @@ impl LynVaultApp {
                         self.goto_unlock(p.to_string_lossy().into_owned(), false);
                     }
                 }
+                ui.add_space(4.0);
                 if ui
                     .add_enabled(idle, egui::Button::new("重新扫描"))
                     .clicked()
@@ -1025,14 +1284,14 @@ impl LynVaultApp {
 
     fn show_unlock(&mut self, ui: &mut egui::Ui) {
         let is_new = self.unlock_is_new;
-        theme::centered_card(ui, 500.0, 430.0, |ui| {
+        theme::centered_card(ui, 520.0, 360.0, |ui| {
             ui.label(
                 egui::RichText::new(if is_new {
                     "新建保险柜"
                 } else {
                     "打开保险柜"
                 })
-                .size(16.0)
+                .size(19.0)
                 .strong()
                 .color(theme::INK),
             );
@@ -1159,26 +1418,29 @@ impl LynVaultApp {
                                     .to_string()
                             })
                             .unwrap_or_else(|| "（可选，二次密钥文件）".into());
-                        ui.label(
-                            egui::RichText::new(fk_display)
-                                .monospace()
-                                .size(11.0)
-                                .color(theme::MUTED),
-                        );
-                        if ui.small_button("选择…").clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_title("选择文件密钥（二次密钥）")
-                                .pick_file()
-                            {
-                                self.file_key = Some(p.to_string_lossy().into_owned());
-                                self.use_file_key = true;
+                        ui.horizontal(|ui| {
+                            let short: String = fk_display.chars().take(22).collect();
+                            ui.label(
+                                egui::RichText::new(short)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme::MUTED),
+                            );
+                            if ui.small_button("选择…").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .set_title("选择文件密钥（二次密钥）")
+                                    .pick_file()
+                                {
+                                    self.file_key = Some(p.to_string_lossy().into_owned());
+                                    self.use_file_key = true;
+                                }
                             }
-                        }
-                        if self.file_key.is_some() && ui.small_button("清除").clicked() {
-                            self.file_key = None;
-                            self.use_file_key = false;
-                        }
-                        ui.checkbox(&mut self.use_file_key, "使用文件密钥二因子解锁");
+                            if self.file_key.is_some() && ui.small_button("清除").clicked() {
+                                self.file_key = None;
+                                self.use_file_key = false;
+                            }
+                            ui.checkbox(&mut self.use_file_key, "使用二因子解锁");
+                        });
                         ui.end_row();
                     }
                 });
@@ -1200,6 +1462,7 @@ impl LynVaultApp {
                 if submit {
                     self.submit_unlock();
                 }
+                ui.add_space(8.0);
                 if ui
                     .add_enabled(self.idle(), egui::Button::new("返回"))
                     .clicked()
@@ -1295,9 +1558,25 @@ impl LynVaultApp {
                         s_resp.request_focus();
                         self.focus_search = false;
                     }
-                    if s_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // 3.2.1：与主界面一致 —— 输入即搜索、Esc 清空并恢复目录视图
+                    if s_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.search_input.clear();
+                        self.search_mode = false;
+                        self.selected.clear();
+                        self.launch_list();
+                    } else if self.idle()
+                        && (s_resp.changed()
+                            || (s_resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                    {
                         let q = self.search_input.trim().to_string();
-                        if !q.is_empty() {
+                        if q.is_empty() {
+                            if self.search_mode {
+                                self.search_mode = false;
+                                self.selected.clear();
+                                self.launch_list();
+                            }
+                        } else {
                             self.search_mode = true;
                             self.selected.clear();
                             self.busy = Some(op_search(self.shared.clone(), q));
@@ -1325,9 +1604,10 @@ impl LynVaultApp {
                 bottom: 8.0,
             })
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let idle = self.idle();
-                    let has_sel = !self.selected.is_empty();
+                let idle = self.idle();
+                let has_sel = !self.selected.is_empty();
+                // 第一行：文件操作
+                ui.horizontal(|ui| {
                     if ui
                         .add_enabled(idle, egui::Button::new("导入文件"))
                         .clicked()
@@ -1453,12 +1733,88 @@ impl LynVaultApp {
                             }
                         }
                     }
-                    theme::toolbar_sep(ui);
+                    ui.add_space(ui.available_width().max(0.0) - 96.0);
                     if ui
-                        .add_enabled(idle, egui::Button::new("保险柜管理…"))
+                        .add_enabled(idle, egui::Button::new("关闭保险柜"))
+                        .clicked()
+                    {
+                        self.preview = None;
+                        self.modal = None;
+                        self.admin = None;
+                        self.audit = None;
+                        self.selected.clear();
+                        self.busy = Some(op_close(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(2.0);
+                // 第二行：管理 / 安全（与主界面工具栏功能对齐）
+                ui.horizontal(|ui| {
+                    // 3.2.1：与主界面工具栏对齐的管理 / 新功能直达按钮
+                    if ui
+                        .add_enabled(idle, egui::Button::new("分区管理…"))
                         .clicked()
                     {
                         self.admin = Some(AdminUi::new());
+                        self.busy = Some(op_list_partitions(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("整理保险柜"))
+                        .clicked()
+                    {
+                        self.busy = Some(op_defragment(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                    if ui
+                        .add_enabled(
+                            idle,
+                            egui::Button::new(
+                                egui::RichText::new("销毁保险箱").color(theme::DANGER),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.modal = Some(Modal::ConfirmDestroy { stage: 1 });
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("修改密码…"))
+                        .clicked()
+                    {
+                        self.admin = Some(AdminUi::focused(AdminSection::Password));
+                        self.busy = Some(op_list_partitions(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("完整性体检"))
+                        .clicked()
+                    {
+                        self.busy = Some(op_verify(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("胁迫密码…"))
+                        .on_hover_text("标记 / 解除胁迫分区、演练与物理清理")
+                        .clicked()
+                    {
+                        self.admin = Some(AdminUi::focused(AdminSection::Duress));
+                        self.busy = Some(op_list_partitions(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                    if ui
+                        .add_enabled(idle, egui::Button::new("文件密钥…"))
+                        .on_hover_text("二因子文件密钥开关")
+                        .clicked()
+                    {
+                        self.admin = Some(AdminUi::focused(AdminSection::FileKey));
                         self.busy = Some(op_list_partitions(self.shared.clone()));
                         self.progress = None;
                         self.bytes_progress = None;
@@ -1478,20 +1834,6 @@ impl LynVaultApp {
                     if ui.add_enabled(idle, egui::Button::new("设置")).clicked() {
                         // 读取动作由设置窗口首次渲染时发起（避免重复请求）
                         self.settings = Some(SettingsUi::new());
-                    }
-                    theme::toolbar_sep(ui);
-                    if ui
-                        .add_enabled(idle, egui::Button::new("关闭保险柜"))
-                        .clicked()
-                    {
-                        self.preview = None;
-                        self.modal = None;
-                        self.admin = None;
-                        self.audit = None;
-                        self.selected.clear();
-                        self.busy = Some(op_close(self.shared.clone()));
-                        self.progress = None;
-                        self.bytes_progress = None;
                     }
                 });
             });
@@ -1554,9 +1896,26 @@ impl LynVaultApp {
                                 } else {
                                     Some(human_size(it.size.unwrap_or(0)))
                                 };
+                                // 3.2.1：Windows 下按扩展名显示系统图标（缓存纹理，失败回退 emoji）
+                                let icon_tex = if it.is_folder {
+                                    None
+                                } else {
+                                    let ext = it
+                                        .name
+                                        .rsplit('.')
+                                        .next()
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase();
+                                    if !self.icon_cache.contains_key(&ext) {
+                                        let tex = theme::load_system_file_icon(ui.ctx(), &ext);
+                                        self.icon_cache.insert(ext.clone(), tex);
+                                    }
+                                    self.icon_cache.get(&ext).and_then(|t| t.clone())
+                                };
                                 let resp = theme::file_row(
                                     ui,
                                     theme::file_icon(&it.name, it.is_folder),
+                                    icon_tex.as_ref(),
                                     &it.name,
                                     size_str.as_deref(),
                                     is_sel,
@@ -1664,7 +2023,12 @@ impl LynVaultApp {
             return;
         }
         self.pending_preview_vpath = Some(vpath.clone());
-        self.busy = Some(op_preview(self.shared.clone(), vpath, None));
+        let ext = vpath.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        self.busy = if is_media_ext(&ext) {
+            Some(op_media_preview(self.shared.clone(), vpath))
+        } else {
+            Some(op_preview(self.shared.clone(), vpath, None))
+        };
         self.progress = None;
         self.bytes_progress = None;
     }
@@ -1685,6 +2049,7 @@ impl LynVaultApp {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 let idle = self.idle();
+                let mut focus = admin.focus.take();
 
                 if let Some(n) = &admin.notice {
                     ui.colored_label(theme::SUCCESS, n);
@@ -1756,10 +2121,30 @@ impl LynVaultApp {
                         } else {
                             let pw = std::mem::take(&mut admin.new_alias_pw);
                             admin.error = None;
+                            let keyfile = admin.new_alias_keyfile.clone();
                             self.busy =
-                                Some(op_add_partition(self.shared.clone(), alias, pw, None));
+                                Some(op_add_partition(self.shared.clone(), alias, pw, keyfile));
                             self.progress = None;
                             self.bytes_progress = None;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("新分区密钥文件");
+                    match &admin.new_alias_keyfile {
+                        Some(p) => {
+                            ui.weak(p);
+                            if ui.add_enabled(idle, egui::Button::new("清除")).clicked() {
+                                admin.new_alias_keyfile = None;
+                            }
+                        }
+                        None => {
+                            ui.weak("（可选，启用分区级二因子）");
+                        }
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("选择…")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            admin.new_alias_keyfile = Some(p.to_string_lossy().into_owned());
                         }
                     }
                 });
@@ -1767,6 +2152,10 @@ impl LynVaultApp {
                 ui.separator();
 
                 // ── 修改密码 ──
+                if focus == Some(AdminSection::Password) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    focus = None;
+                }
                 ui.heading("修改密码");
                 egui::Grid::new("admin_pw_grid")
                     .num_columns(2)
@@ -1839,6 +2228,10 @@ impl LynVaultApp {
                 ui.separator();
 
                 // ── 文件密钥二因子 ──
+                if focus == Some(AdminSection::FileKey) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    focus = None;
+                }
                 ui.heading("文件密钥（二次密钥）");
                 if admin.fk.is_none() {
                     if !admin.fk_requested && self.busy.is_none() {
@@ -1962,6 +2355,186 @@ impl LynVaultApp {
                     ui.colored_label(if *ok { theme::SUCCESS } else { theme::DANGER }, msg);
                 }
                 ui.weak("体检为只读；整理会重建文件并擦除旧数据区，期间请勿中断。");
+
+                ui.separator();
+
+                // ── 3.2.1：胁迫密码 ──
+                if focus == Some(AdminSection::Duress) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
+                ui.heading("胁迫密码");
+                if admin.duress_status.is_none() && self.busy.is_none() {
+                    self.busy = Some(op_duress_status(self.shared.clone()));
+                }
+                let (marked, active, duress_partitions) = admin
+                    .duress_status
+                    .clone()
+                    .unwrap_or_else(|| (false, None, Vec::new()));
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(idle, egui::Button::new("刷新状态"))
+                        .clicked()
+                    {
+                        self.busy = Some(op_duress_status(self.shared.clone()));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "当前分区：{} · 胁迫标记：{}",
+                            active.as_deref().unwrap_or("未知"),
+                            if marked { "已设置" } else { "未设置" }
+                        ))
+                        .color(if marked {
+                            theme::WARNING
+                        } else {
+                            theme::MUTED
+                        }),
+                    );
+                });
+                ui.weak(
+                    "用带标记的分区口令开柜会永久销毁其他分区条目；标记存于加密索引，外部不可见。",
+                );
+
+                ui.horizontal(|ui| {
+                    ui.label("目标分区");
+                    egui::ComboBox::from_id_salt("gui-duress-partition")
+                        .selected_text(if admin.duress_alias.is_empty() {
+                            "（选择分区）".to_string()
+                        } else {
+                            admin.duress_alias.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            for alias in &duress_partitions {
+                                ui.selectable_value(&mut admin.duress_alias, alias.clone(), alias);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("分区密码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut admin.duress_pw)
+                            .password(true)
+                            .hint_text("目标分区密码"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("密钥文件");
+                    match &admin.duress_keyfile {
+                        Some(p) => {
+                            ui.weak(p);
+                            if ui.add_enabled(idle, egui::Button::new("清除")).clicked() {
+                                admin.duress_keyfile = None;
+                            }
+                        }
+                        None => {
+                            ui.weak("（可选，未选择）");
+                        }
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("选择…")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            admin.duress_keyfile = Some(p.to_string_lossy().into_owned());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            idle && !admin.duress_alias.is_empty() && !admin.duress_pw.is_empty(),
+                            egui::Button::new("设为胁迫分区"),
+                        )
+                        .clicked()
+                    {
+                        self.busy = Some(op_duress_set_mark(
+                            self.shared.clone(),
+                            admin.duress_alias.clone(),
+                            std::mem::take(&mut admin.duress_pw),
+                            admin.duress_keyfile.clone(),
+                        ));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                    if ui
+                        .add_enabled(
+                            idle && !admin.duress_alias.is_empty() && !admin.duress_pw.is_empty(),
+                            egui::Button::new("解除标记"),
+                        )
+                        .clicked()
+                    {
+                        self.busy = Some(op_duress_clear_mark(
+                            self.shared.clone(),
+                            admin.duress_alias.clone(),
+                            std::mem::take(&mut admin.duress_pw),
+                            admin.duress_keyfile.clone(),
+                        ));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label("胁迫演练（在临时副本上真实触发，原件零接触）");
+                ui.horizontal(|ui| {
+                    ui.label("胁迫密码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut admin.duress_drill_pw)
+                            .password(true)
+                            .hint_text("要验证的胁迫分区密码"),
+                    );
+                    match &admin.duress_drill_keyfile {
+                        Some(p) => {
+                            ui.weak(p);
+                            if ui.add_enabled(idle, egui::Button::new("清除")).clicked() {
+                                admin.duress_drill_keyfile = None;
+                            }
+                        }
+                        None => {
+                            ui.weak("（密钥文件可选）");
+                        }
+                    }
+                    if ui.add_enabled(idle, egui::Button::new("选择…")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_file() {
+                            admin.duress_drill_keyfile = Some(p.to_string_lossy().into_owned());
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            idle && !admin.duress_drill_pw.is_empty(),
+                            egui::Button::new("演练"),
+                        )
+                        .clicked()
+                    {
+                        self.busy = Some(op_duress_rehearsal(
+                            self.shared.clone(),
+                            std::mem::take(&mut admin.duress_drill_pw),
+                            admin.duress_drill_keyfile.clone(),
+                        ));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label("物理清理（随机覆写其他分区头部与密文残留，不可逆）");
+                ui.horizontal(|ui| {
+                    ui.label("确认密码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut admin.duress_scrub_pw)
+                            .password(true)
+                            .hint_text("当前分区密码"),
+                    );
+                    if ui
+                        .add_enabled(
+                            idle && !admin.duress_scrub_pw.is_empty(),
+                            egui::Button::new(
+                                egui::RichText::new("清理其他分区…").color(theme::DANGER),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.modal = Some(Modal::ConfirmDuressScrub { stage: 1 });
+                    }
+                });
 
                 ui.separator();
 
@@ -2400,6 +2973,69 @@ impl LynVaultApp {
                     reopen = Some(modal);
                 }
             }
+            Modal::ConfirmDuressScrub { stage } => {
+                let mut open = true;
+                let mut close = false;
+                let mut next = false;
+                let mut confirm = false;
+                egui::Window::new(if *stage <= 1 {
+                    "胁迫物理清理"
+                } else {
+                    "最终确认"
+                })
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if *stage <= 1 {
+                        ui.colored_label(
+                            theme::DANGER,
+                            "将随机覆写其他所有分区的头部条目与密文残留，数据永久不可恢复！",
+                        );
+                    } else {
+                        ui.colored_label(theme::DANGER, "再次确认：立即物理清理其他分区？");
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if *stage <= 1 {
+                                "继续"
+                            } else {
+                                "确认清理"
+                            })
+                            .clicked()
+                        {
+                            if *stage <= 1 {
+                                next = true;
+                            } else {
+                                confirm = true;
+                            }
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if close {
+                    open = false;
+                }
+                if next {
+                    reopen = Some(Modal::ConfirmDuressScrub { stage: 2 });
+                } else if confirm {
+                    let pwd = self
+                        .admin
+                        .as_mut()
+                        .map(|a| std::mem::take(&mut a.duress_scrub_pw))
+                        .unwrap_or_default();
+                    let keyfile = self.admin.as_ref().and_then(|a| a.duress_keyfile.clone());
+                    self.busy = Some(op_duress_scrub(self.shared.clone(), pwd, keyfile));
+                    self.progress = None;
+                    self.bytes_progress = None;
+                } else if open {
+                    reopen = Some(modal);
+                }
+            }
             Modal::MoveTo { vpaths, dest } => {
                 let mut open = true;
                 let mut close = false;
@@ -2509,11 +3145,34 @@ impl LynVaultApp {
                 ui.weak("长时间无键鼠输入后自动关闭保险柜（密钥清零 + 审计落盘）。");
 
                 ui.separator();
+                ui.heading("窗口尺寸");
+                ui.horizontal(|ui| {
+                    ui.label("宽度");
+                    ui.add(
+                        egui::DragValue::new(&mut s.window_width)
+                            .range(480..=3840)
+                            .speed(1.0),
+                    );
+                    ui.label("× 高度");
+                    ui.add(
+                        egui::DragValue::new(&mut s.window_height)
+                            .range(360..=2160)
+                            .speed(1.0),
+                    );
+                });
+                ui.weak("保存后立即应用到当前窗口，下次启动沿用。");
+
+                ui.separator();
+                ui.heading("防截屏保护");
+                ui.checkbox(&mut s.anti_screenshot, "开启防截屏（Win10 2004+ 完全隐藏）");
+                ui.weak("开启后本窗口不会出现在截屏 / 录屏 / 远程共享画面中；无法阻止物理拍摄。");
+
+                ui.separator();
                 ui.heading("配置持久化");
                 match &s.location {
                     Some(loc) if s.enabled => {
                         ui.label(egui::RichText::new(format!("已启用：{}", loc)).size(12.0));
-                        ui.weak("主题 / 自动锁定 / 窗口尺寸等设置会随程序保存。");
+                        ui.weak("自动锁定 / 窗口尺寸 / 防截屏等设置会随程序保存。");
                     }
                     _ => {
                         ui.label("当前未启用持久化，设置仅在本次运行内有效。");
@@ -2526,7 +3185,13 @@ impl LynVaultApp {
                     if theme::primary_button(ui, "保存设置", idle).clicked() {
                         s.notice = None;
                         s.error = None;
-                        self.busy = Some(op_settings_save(s.autolock, None));
+                        self.busy = Some(op_settings_save(
+                            s.autolock,
+                            s.anti_screenshot,
+                            s.window_width,
+                            s.window_height,
+                            None,
+                        ));
                         self.progress = None;
                         self.bytes_progress = None;
                     }
@@ -2539,6 +3204,9 @@ impl LynVaultApp {
                         s.error = None;
                         self.busy = Some(op_settings_save(
                             s.autolock,
+                            s.anti_screenshot,
+                            s.window_width,
+                            s.window_height,
                             Some(crate::settings::ConfigLocation::Portable),
                         ));
                         self.progress = None;
@@ -2553,6 +3221,9 @@ impl LynVaultApp {
                         s.error = None;
                         self.busy = Some(op_settings_save(
                             s.autolock,
+                            s.anti_screenshot,
+                            s.window_width,
+                            s.window_height,
                             Some(crate::settings::ConfigLocation::AppData),
                         ));
                         self.progress = None;
@@ -2643,15 +3314,29 @@ impl LynVaultApp {
             .default_width(640.0)
             .default_height(480.0)
             .show(ctx, |ui| match &mut preview.kind {
-                PreviewKind::Image { handle, size } => match handle {
+                PreviewKind::Image { handle, size, zoom } => match handle {
                     Some(h) => {
-                        // 按窗口宽度自适应缩放
+                        // 3.2.1：滚轮 / 触控板缩放（与主界面图片预览一致）
+                        let rect = ui.available_rect_before_wrap();
+                        if ui.rect_contains_pointer(rect) {
+                            let (zoom_delta, scroll_y) =
+                                ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y));
+                            *zoom =
+                                (*zoom * zoom_delta * (1.0 + scroll_y * 0.0015)).clamp(0.2, 8.0);
+                        }
                         let avail = ui.available_width();
-                        let scale = (avail / size[0].max(1) as f32).min(3.0);
+                        let base = (avail / size[0].max(1) as f32).min(3.0);
+                        let scale = base * *zoom;
                         let disp = egui::vec2(size[0] as f32 * scale, size[1] as f32 * scale);
-                        // egui 0.29：Ui::image 单参数，尺寸经 SizedTexture 携带
-                        ui.image(egui::load::SizedTexture::new(h.id(), disp));
-                        ui.weak(format!("{} × {} 像素", size[0], size[1]));
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            ui.image(egui::load::SizedTexture::new(h.id(), disp));
+                        });
+                        ui.weak(format!(
+                            "{} × {} 像素 · 缩放 {:.0}%（滚轮缩放）",
+                            size[0],
+                            size[1],
+                            *zoom * 100.0
+                        ));
                     }
                     None => {
                         ui.spinner();
@@ -2758,6 +3443,12 @@ enum RowAction {
 
 impl eframe::App for LynVaultApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe 在窗口初始化 / 系统主题切换时可能重置 style（表现为原生
+        // Button / TextEdit 退回默认灰底 #E6E6E6），检测到即重新应用纯白主题。
+        if ctx.style().visuals.widgets.inactive.weak_bg_fill != theme::SURFACE {
+            theme::apply(ctx);
+        }
+
         // 关闭请求拦截（eframe 0.29 无 App::on_close_event）：窗口关闭时保险柜
         // 仍打开 → 先走正常 close（审计补落盘 + 密钥清零）再放行退出，
         // 避免 Vault::Drop 只清密钥不落盘丢失审计
@@ -2767,10 +3458,17 @@ impl eframe::App for LynVaultApp {
                 v.close();
             }
             *guard = None;
+            crate::clipboard_guard::stop();
+            crate::commands::clear_session_file_key_response();
+            super::media_proxy::stop();
+            crate::commands::media::clear_media_tokens();
             self.close_confirmed = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        self.poll_force_lock();
+        self.poll_forwarded_vault();
+        self.pump_drops();
         self.track_activity(ctx);
         self.poll_busy(ctx);
         self.handle_drops(ctx);

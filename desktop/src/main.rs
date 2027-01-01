@@ -307,37 +307,10 @@ fn idle_lock_watchdog(state: Arc<commands::AppState>) {
         if minutes == 0 {
             continue; // 用户显式禁用自动锁定
         }
-        let idle_ms = last_input_idle_ms();
+        let idle_ms = platform::last_input_idle_ms();
         if idle_ms >= minutes as u64 * 60 * 1000 {
             // 与锁屏同一关闭流程：关柜 + 停剪贴板保护 + 通知前端回启动弹窗
             let _ = commands::system_lock_vault(&state);
-        }
-    }
-}
-
-/// 系统级空闲毫秒数（距最后一次键鼠输入）
-/// 3.0.0（L-5 审计修复）：GetTickCount → GetTickCount64 —— 32 位 tick 在系统
-/// 连续运行 49.7 天后回绕，回绕点附近 `saturating_sub` 会算出接近 u32::MAX 的
-/// 假空闲时长，触发用户正在使用时的误关柜（每 49.7 天一次、持续约 2 分钟窗口）。
-/// GetTickCount64 的 64 位时基在实用时间内不回绕；dwTime（32 位）与 64 位
-/// 现值的差按 u32 回绕语义正确折算。
-#[cfg(windows)]
-fn last_input_idle_ms() -> u64 {
-    use windows::Win32::System::SystemInformation::GetTickCount64;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-    unsafe {
-        let mut info = LASTINPUTINFO {
-            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-            dwTime: 0,
-        };
-        if GetLastInputInfo(&mut info).as_bool() {
-            // dwTime 是 32 位时基：先取模对齐到同一回绕窗口再作差（u32 减法
-            // 的回绕语义天然正确，结果落在 0..2^32 毫秒 ≈ 49.7 天内 ——
-            // 真实空闲不可能超过它，误判方向只会是「已回绕的新输入」→ 0 附近）
-            let now32 = (GetTickCount64() & 0xFFFF_FFFF) as u32;
-            now32.wrapping_sub(info.dwTime) as u64
-        } else {
-            0 // 查询失败不触发锁定（前端定时器仍在）
         }
     }
 }
@@ -572,10 +545,30 @@ fn main() {
     commands::set_launch_vault_arg(launch_vault.clone());
 
     // 3.1.0：--gui 显式使用备用界面（日常可用的完整文件管理前端，非应急通道）。
-    // 直接进入 egui 界面，不启动 WebView、不参与单实例竞争
-    //（与主界面并行运行由保险柜文件的独占打开互斥兜底）。
+    // 3.2.1：参与单实例竞争 —— 双击 .lyt 时转发到已运行的 --gui 实例；
+    // 仍不启动 WebView，但共用防截屏 / 剪贴板保护 / 系统事件 / 空闲看门狗。
     if argv.iter().any(|a| a == "--gui") {
-        if let Err(e) = gui::run(launch_vault) {
+        let forward_rx = single_instance::init_gui_forward_channel();
+        let acquired = if argv.iter().any(|a| a == "--switch-to-gui") {
+            single_instance::acquire_after_gui_switch()
+        } else {
+            single_instance::acquire_or_forward(argv.clone())
+        };
+        if !acquired {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("single-instance".into())
+            .spawn(single_instance::server_loop)
+            .map_err(|e| log::warn!("备用界面单实例监听线程启动失败: {:?}", e))
+            .ok();
+        #[cfg(windows)]
+        std::thread::Builder::new()
+            .name("file-assoc".into())
+            .spawn(file_assoc::register_if_absent)
+            .map_err(|e| log::warn!(".lyt 文件关联注册线程启动失败: {:?}", e))
+            .ok();
+        if let Err(e) = gui::run(launch_vault, forward_rx) {
             log::error!("备用界面异常退出: {}", e);
             platform::fatal_startup_error("LynVault 备用界面", &format!("备用界面异常退出：{}", e));
         }
@@ -660,7 +653,9 @@ fn main() {
         );
         // 3.1.0：主界面彻底无法启动时自动切换到不依赖 WebView 的备用 GUI，
         // 用户仍可完成开柜 / 浏览 / 导入 / 提取 / 预览 / 编辑全链路。
-        if let Err(e) = gui::run(launch_vault) {
+        // 降级路径不注册 GUI 转发通道（该进程仍持有主界面的单实例通道）
+        let (_tx, dummy_rx) = std::sync::mpsc::channel();
+        if let Err(e) = gui::run(launch_vault, dummy_rx) {
             log::error!("备用界面异常退出: {}", e);
             platform::fatal_startup_error("LynVault 备用界面", &format!("备用界面异常退出：{}", e));
         }

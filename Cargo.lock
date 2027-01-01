@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "LynVault"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "base64 0.22.1",
  "eframe",
@@ -15,6 +15,7 @@ dependencies = [
  "libc",
  "log",
  "rand 0.8.8",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -4805,7 +4806,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "3.2.0"
+version = "3.2.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",

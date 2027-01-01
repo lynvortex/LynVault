@@ -463,3 +463,114 @@ body.has-modal #status-bar { filter: grayscale(0.55) brightness(0.76); pointer-e
 }
 .persist-option { display: flex; gap: 8px; align-items: flex-start; margin: 10px 0; font-size: 12px; cursor: pointer; }
 .persist-option input { margin-top: 2px; }
+
+/* 3.2.1：设置弹窗对齐 egui 备用界面设置窗口的纯白 / 冷灰分层风格 */
+#dialog.settings-dialog {
+    width: 480px;
+    max-width: 90vw;
+    padding: 20px;
+    background: #ffffff;
+    border: 1px solid #dae2ec;
+    border-radius: 14px;
+    box-shadow: 0 14px 34px rgba(16, 35, 56, 0.18);
+    color: #172333;
+}
+#dialog.settings-dialog #dialog-title {
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid #e4eaf1;
+    font-size: 16px;
+    font-weight: 650;
+    color: #172333;
+}
+#dialog.settings-dialog .settings-group {
+    background: #f7f9fc;
+    border: 1px solid #e4eaf1;
+    border-radius: 10px;
+    padding: 12px 14px;
+    margin-bottom: 10px;
+}
+#dialog.settings-dialog .sg-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: #284258;
+    margin-bottom: 8px;
+}
+#dialog.settings-dialog .sg-desc {
+    color: #7b8c9d;
+    font-size: 11.5px;
+    line-height: 1.5;
+    margin-top: 6px;
+}
+#dialog.settings-dialog .settings-row { margin-bottom: 0; gap: 10px; }
+#dialog.settings-dialog .settings-row > label:first-child {
+    width: auto;
+    font-size: 12.5px;
+    color: #284258;
+}
+#dialog.settings-dialog .settings-row input[type="text"] {
+    width: 96px;
+    background: #ffffff;
+    border: 1px solid #dae2ec;
+    border-radius: 7px;
+    color: #172333;
+    box-shadow: none;
+    margin-bottom: 0;
+}
+#dialog.settings-dialog .win-size input[type="text"] { width: 68px !important; }
+#dialog.settings-dialog #dialog-body input[type="text"]:focus {
+    outline: none;
+    border-color: #2474d5;
+    box-shadow: 0 0 0 2px rgba(36, 116, 213, 0.16);
+    background: #ffffff;
+}
+#dialog.settings-dialog .sg-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: #284258;
+    cursor: pointer;
+    margin-bottom: 0;
+}
+#dialog.settings-dialog .persist-btn {
+    background: linear-gradient(110deg, #0b9eac, #2474d5);
+    box-shadow: 0 4px 12px rgba(36, 116, 213, 0.22);
+    border-radius: 8px;
+    margin-top: 2px;
+}
+#dialog.settings-dialog #dialog-buttons {
+    border-top: 1px solid #e4eaf1;
+    padding-top: 12px;
+    margin-top: 4px;
+}
+#dialog.settings-dialog #dialog-buttons button {
+    background: #ffffff;
+    border: 1px solid #dae2ec;
+    border-radius: 8px;
+    color: #284258;
+    box-shadow: none;
+}
+#dialog.settings-dialog #dialog-buttons button:hover {
+    background: #f4f7fa;
+    border-color: #9ab4cc;
+}
+#dialog.settings-dialog #dialog-buttons .btn-ok {
+    background: linear-gradient(110deg, #0b9eac, #2474d5);
+    border-color: transparent;
+    color: #ffffff;
+    box-shadow: 0 4px 12px rgba(36, 116, 213, 0.22);
+}
+#dialog.settings-dialog #dialog-buttons .btn-ok:hover { filter: brightness(1.06); }
+#dialog.settings-dialog .sg-persist-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+#dialog.settings-dialog .sg-persist-btn {
+    background: #ffffff;
+    border: 1px solid #dae2ec;
+    border-radius: 8px;
+    color: #284258;
+    padding: 7px 12px;
+    font-size: 12px;
+    cursor: pointer;
+    box-shadow: none;
+}
+#dialog.settings-dialog .sg-persist-btn:hover { background: #f4f7fa; border-color: #9ab4cc; }

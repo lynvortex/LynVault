@@ -1,6 +1,6 @@
 [package]
 name = "LynVault"
-version = "3.2.0"
+version = "3.2.1"
 edition = "2021"
 # cargo-deny licenses 门禁要求 manifest 显式声明（与仓库根 LICENSE 一致）
 license = "MIT"
@@ -53,6 +53,9 @@ eframe = { version = "0.29", default-features = false, features = [
     "x11",
 ] }
 egui = "0.29"
+# 备用 GUI 从 eframe CreationContext 取原生窗口句柄以启用防截屏
+# （与 eframe 0.29 使用同一版本，不引入新 crate）
+raw-window-handle = "0.6"
 
 # Windows 专属依赖：系统图标读取 + .lyt 文件关联自注册 + 防截屏 + 已知目录 + 外部链接
 # 3.2.0：Tauri 移除后统一使用 windows 0.57（不再与 tauri 内部 windows 版本并存）

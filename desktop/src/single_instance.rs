@@ -344,6 +344,43 @@ pub fn acquire_or_forward(args: Vec<String>) -> bool {
     }
 }
 
+/// 3.2.1：从主界面「GUI启动」切换到备用界面时，主实例会在 150ms 后退出并
+/// 释放单实例端口。此时拉起的 `--gui` 子进程若走普通 `acquire_or_forward`，
+/// 会被当成第二实例转发掉，随后主实例退出 → 两个窗口一起消失（GUI 启动失败）。
+/// 因此切换子进程带 `--switch-to-gui` 标记，专门等待端口释放后抢占首实例资格，
+/// 不把空路径转发给即将退出的主实例。
+/// 等待超时或端口被无关程序占用时降级为普通启动（GUI 可用，仅缺单实例监听）。
+pub fn acquire_after_gui_switch() -> bool {
+    let cfg = si_config();
+    // 主实例在 spawn 后 150ms 退出，先让出这段时间，避免轮询期间产生无谓转发
+    std::thread::sleep(Duration::from_millis(220));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match TcpListener::bind(("127.0.0.1", cfg.port)) {
+            Ok(listener) => {
+                if let Ok(mut guard) = LISTENER.lock() {
+                    *guard = Some(listener);
+                }
+                return true;
+            }
+            Err(_) => {
+                if !try_forward(&[], &cfg) {
+                    log::warn!(
+                        "GUI 切换：单实例端口 {} 被无关程序占用，降级普通启动",
+                        cfg.port
+                    );
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    log::warn!("GUI 切换：等待主实例释放单实例端口超时，降级普通启动");
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 /// 尝试把参数转发给既有实例（令牌握手，带回执）。返回 true = 转发成功。
 fn try_forward(args: &[String], cfg: &SiConfig) -> bool {
     let Ok(stream) = TcpStream::connect(("127.0.0.1", cfg.port)) else {
@@ -538,8 +575,27 @@ pub fn focus_existing_window() {
     crate::bridge::focus_window();
 }
 
+/// 备用 GUI 模式的转发接收器（设置后优先于 WebView 前端事件通道）
+static GUI_FORWARD: Mutex<Option<std::sync::mpsc::Sender<String>>> = Mutex::new(None);
+
+/// 3.2.1：备用 GUI 模式在启动 server_loop 前建立 .lyt 转发通道，
+/// 返回 UI 侧接收端；先注册再监听，消除转发到达时通道尚未就绪的竞态。
+pub fn init_gui_forward_channel() -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Ok(mut g) = GUI_FORWARD.lock() {
+        *g = Some(tx);
+    }
+    rx
+}
+
 /// 处理转发来的打开请求：等前端就绪 → 聚焦窗口 → 发事件
 fn handle_vault_request(path: String) {
+    let gui_tx = GUI_FORWARD.lock().ok().and_then(|g| g.clone());
+    if let Some(tx) = gui_tx {
+        crate::platform::focus_main_window();
+        let _ = tx.send(path);
+        return;
+    }
     // 等前端就绪（最长 60 秒），避免事件发出去时 webview 还没注册监听器。
     // 2.8.2：以 100ms 忙轮询等待 —— 等待期间占用一个并发槽（上限 8），
     // 超时即放弃，不无限占用。

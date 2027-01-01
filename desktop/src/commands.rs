@@ -1416,9 +1416,10 @@ pub fn frontend_ready() -> Result<(), String> {
 
 /// 3.1.1：从主界面切换到内置 GUI（egui）版。
 ///
-/// 拉起同一可执行文件的 `--gui` 子进程后退出主窗口 —— `--gui` 分支在 main 里
-/// 先于单实例竞争处理，因此不会与当前实例的端口冲突；父子进程不共享会话，
-/// 切换时机限定在启动检测弹窗（此时没有任何保险柜处于打开状态）。
+/// 拉起同一可执行文件的 `--gui --switch-to-gui` 子进程后退出主窗口 ——
+/// 3.2.1 起 `--gui` 也参与单实例竞争，故切换子进程带 `--switch-to-gui` 标记，
+/// 等待本实例退出释放单实例端口后再抢占首实例资格，避免被当普通第二实例转发掉；
+/// 父子进程不共享会话，切换时机限定在启动检测弹窗（此时没有保险柜处于打开状态）。
 ///
 /// 3.2.0：去掉 AppHandle —— 退出事件循环改走 bridge 事件队列（延迟 150ms，
 /// 让本次 invoke 的成功回执先派发到 WebView）。
@@ -1441,6 +1442,7 @@ pub async fn launch_gui_mode(state: Arc<AppState>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径：{}", e))?;
     std::process::Command::new(&exe)
         .arg("--gui")
+        .arg("--switch-to-gui")
         .spawn()
         .map_err(|e| format!("启动 GUI 版失败：{}", e))?;
     // 子进程已拉起，主窗口让位（避免两个前台界面并存）
@@ -1907,7 +1909,7 @@ pub async fn get_settings() -> Result<serde_json::Value, String> {
         })),
         None => Ok(serde_json::json!({
             "enabled": false,
-            "settings": serde_json::to_value(crate::settings::Settings::default())
+            "settings": serde_json::to_value(crate::settings::load_effective())
                 .map_err(|e| e.to_string())?,
         })),
     })
@@ -1926,11 +1928,9 @@ pub async fn enable_persistence(location: String) -> Result<String, String> {
         // 与「还原默认」/ 启动兜底 / 前端 adaptiveWindowSize 同一公式；
         // 已有配置迁移到新位置时保留用户既有尺寸
         let existing = crate::settings::load_active();
-        let mut s = existing
-            .as_ref()
-            .map(|(_, s)| s.clone())
-            .unwrap_or_default();
-        if existing.is_none() {
+        // 3.2.1：启用持久化时把当前会话设置一并迁移过去（未启用时用户可直接调设置）
+        let mut s = crate::settings::load_effective();
+        if existing.is_none() && crate::settings::session_settings().is_none() {
             if let Some((mw, mh)) = crate::platform::primary_monitor_logical() {
                 let (w, h) = crate::settings::adaptive_window_size(mw, mh);
                 s.window_width = w;
@@ -1938,6 +1938,7 @@ pub async fn enable_persistence(location: String) -> Result<String, String> {
             }
         }
         let path = crate::settings::save_to(loc, &s)?;
+        crate::settings::clear_session_settings();
         Ok(path.to_string_lossy().to_string())
     })
 }
@@ -1947,6 +1948,7 @@ pub async fn enable_persistence(location: String) -> Result<String, String> {
 pub async fn disable_persistence() -> Result<String, String> {
     catch("disable_persistence", || {
         let path = crate::settings::delete_active()?;
+        crate::settings::clear_session_settings();
         // 3.0.0：关闭持久化即整体回到默认态 —— 防截屏（默认开启）由后端立即
         // 恢复；主题 / 窗口尺寸 / 自动锁定由前端在成功返回后即时应用
         if !crate::platform::apply_anti_screenshot(true) {
@@ -1956,7 +1958,8 @@ pub async fn disable_persistence() -> Result<String, String> {
     })
 }
 
-/// 2.8.0：保存设置（要求已启用持久化）。防截屏开关即时生效。
+/// 2.8.0：保存设置（3.2.1 起未启用持久化时保存到进程内会话，仅本次运行有效）。
+/// 防截屏开关即时生效。
 /// 3.0.1（#8 修复）：保险柜打开期间降低安全等级（关防截屏 / 禁用自动锁）
 /// 必须提供当前分区口令并通过验证 —— 被攻陷的 WebView 一次 invoke 即可解除
 /// SetWindowDisplayAffinity 并禁用自动锁柜的路径就此关闭（F22 的提示条只在
@@ -1977,9 +1980,7 @@ pub async fn save_settings(
                 let guard = lock_vault(state)?;
                 match guard.as_ref() {
                     Some(vault) => {
-                        let current = crate::settings::load_active()
-                            .map(|(_, s)| s)
-                            .unwrap_or_default();
+                        let current = crate::settings::load_effective();
                         let lowered_screenshot = current.anti_screenshot && !s.anti_screenshot;
                         let disabled_autolock =
                             current.autolock_minutes > 0 && s.autolock_minutes == 0;
@@ -2001,14 +2002,16 @@ pub async fn save_settings(
                     .verify_current_password(pwd, None, fk.as_deref())
                     .map_err(|_| "当前分区密码不正确，安全设置未更改".to_string())?;
             }
-            let path = crate::settings::active_config_path()
-                .ok_or("未启用持久化，请先在设置中启用后再修改")?;
-            crate::settings::save_at(&path, &s)?;
+            match crate::settings::active_config_path() {
+                Some(path) => crate::settings::save_at(&path, &s)?,
+                // 3.2.1：未启用持久化也允许直接调整设置，只存进程内、不写盘
+                None => crate::settings::set_session_settings(s.clone()),
+            }
             // 防截屏开关即时生效（主题 / 自动锁定时长由前端即时应用）。
             // 2.8.1：应用失败向上传播 —— 旧实现静默吞掉，用户切开关失败也显示成功
             if !crate::platform::apply_anti_screenshot(s.anti_screenshot) {
                 return Err(
-                    "设置已写入，但防截屏开关应用失败（系统可能不支持，重启后仍以保存值为准）"
+                    "设置已生效，但防截屏开关应用失败（系统可能不支持，重启后仍以保存值为准）"
                         .into(),
                 );
             }
