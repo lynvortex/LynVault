@@ -358,6 +358,23 @@ try {
                 && frag.children[0].className === 'file-item']);
         }
 
+        // 3.3.1 回归：#toolbar 的 backdrop-filter 建立层叠上下文，若未抬升
+        // #toolbar 自身 z-index，「高级功能」下拉菜单会被 #nav / #file-list 遮挡；
+        // 同时遮罩与对话框必须仍高于工具栏，避免弹窗时工具栏可点。
+        {
+            const css = fs.readFileSync('ui/styles.css', 'utf8');
+            const zOf = (selector) => {
+                const m = css.match(new RegExp(selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\{[^}]*?z-index:\\s*(\\d+)'));
+                return m ? Number(m[1]) : null;
+            };
+            const zToolbar = zOf('#toolbar');
+            const zOverlay = zOf('#overlay');
+            const zDialog = zOf('#dialog');
+            ok.push(['advanced menu stacking above nav/file-list', zToolbar !== null && zToolbar > 0]);
+            ok.push(['modal overlay still above toolbar', zOverlay !== null && zToolbar !== null && zOverlay > zToolbar]);
+            ok.push(['dialog still above overlay', zDialog !== null && zOverlay !== null && zDialog > zOverlay]);
+        }
+
         console.log('DEBUG: parsed inputs =', sandbox.__parsed || 0);
         let fail = false;
         for (const [name, pass] of ok) {

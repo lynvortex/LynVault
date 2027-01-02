@@ -164,6 +164,11 @@ button.window-control.window-close {
 button.window-control.window-close:hover:not(:disabled) { background: #d94c62; color: #fff; box-shadow: none; }
 
 #toolbar {
+    /* 3.3.1 修复：backdrop-filter 会创建层叠上下文，使子元素 #advanced-menu 的
+       z-index 无法越过后续 #nav / #file-list；必须抬升 #toolbar 自身层级，
+       否则下拉菜单下半部分（胁迫密码 / 文件密钥）被路径栏半透明遮挡点不动。 */
+    position: relative;
+    z-index: 150;
     display: flex;
     gap: 6px;
     flex-wrap: wrap;
@@ -254,7 +259,8 @@ button.danger:hover:not(:disabled) { background: #fff0f3; color: #ad2945; }
 #file-list.drag-over { outline: 3px dashed rgba(16, 151, 166, 0.65); outline-offset: -9px; background: rgba(221, 250, 245, 0.84); }
 #status-bar { flex-shrink: 0; padding: 6px 14px 8px; color: #60768a; font-size: 12px; }
 
-#overlay { position: fixed; inset: 8px; z-index: 100; border-radius: 16px; background: rgba(19, 38, 61, 0.3); backdrop-filter: blur(3px); }
+/* 3.3.1：遮罩层级须高于 #toolbar(150)，防止弹出对话框时工具栏仍可点击 */
+#overlay { position: fixed; inset: 8px; z-index: 160; border-radius: 16px; background: rgba(19, 38, 61, 0.3); backdrop-filter: blur(3px); }
 #overlay.hidden { display: none; }
 #overlay.startup-modal { z-index: 300; background: rgba(19, 35, 56, 0.52); pointer-events: auto; }
 body.has-modal #toolbar,
