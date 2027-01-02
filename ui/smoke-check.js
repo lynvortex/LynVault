@@ -142,9 +142,10 @@ const STATIC_TREE = {
     dialog: ['dialog-title', 'dialog-body', 'dialog-buttons'],
     'startup-dialog': ['startup-list', 'sd-create', 'sd-open', 'sd-open-other'],
     app: ['titlebar', 'toolbar', 'nav', 'file-list', 'status-bar', 'repo-link',
-          'btn-close', 'btn-add-part', 'btn-del-part', 'btn-duress', 'btn-file-key',
+          'btn-close', 'btn-advanced',
           'btn-import-file', 'btn-import-folder', 'btn-newfolder', 'btn-extract-all',
           'btn-defrag', 'btn-destroy', 'btn-change-pwd', 'btn-audit', 'btn-verify'],
+    'advanced-menu': ['btn-add-part', 'btn-del-part', 'btn-duress', 'btn-file-key'],
     'ctx-menu': [],
 };
 const $ = (sel) => {

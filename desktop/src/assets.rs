@@ -3,7 +3,7 @@
 //! 前端文件在编译期嵌入二进制（单文件 exe），通过 tao+wry 注册的
 //! `lynvault` 协议提供：
 //! - 仅精确匹配的白名单资源（index.html / styles.css / app.js / tauri-shim.js
-//!   / 字体子集），未知路径一律 404 —— 不存在目录遍历或任意文件读取面；
+//!   / 字体子集 / 圆角图标 icon.png），未知路径一律 404 —— 不存在目录遍历或任意文件读取面；
 //! - 响应带 CSP 头（在 Tauri 配置的 CSP 基础上收敛：去掉不再存在的 `ipc:`
 //!   来源，新增 `font-src 'self'` 供内嵌字体使用）；
 //! - `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`。
@@ -52,6 +52,12 @@ static ASSETS: &[Asset] = &[
         path: "/fonts/NotoSansSC-subset.woff2",
         mime: "font/woff2",
         body: include_bytes!("../../ui/fonts/NotoSansSC-subset.woff2"),
+    },
+    Asset {
+        // 3.3.1：标题栏软件名称左侧的圆角应用图标（与 exe / 窗口 / 托盘同源）
+        path: "/icon.png",
+        mime: "image/png",
+        body: include_bytes!("../icons/icon.png"),
     },
 ];
 
@@ -122,6 +128,9 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("object-src 'none'"));
+        let icon = ui_response(&req("GET", "http://lynvault.localhost/icon.png"));
+        assert_eq!(icon.status(), StatusCode::OK);
+        assert_eq!(icon.headers()["content-type"], "image/png");
         // 未知路径 / 目录遍历一律 404
         for uri in [
             "http://lynvault.localhost/../Cargo.toml",

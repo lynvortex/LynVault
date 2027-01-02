@@ -1,4 +1,4 @@
-// LynVault 3.3.0 主界面脚本（wry + tao 自封壳 + IPC 白名单桥接）
+// LynVault 3.3.1 主界面脚本（wry + tao 自封壳 + IPC 白名单桥接）
 // 通过 tauri-shim.js 提供的 __TAURI__ 兼容子集调用后端命令
 let invoke, tauriOpen, tauriSave;
 
@@ -159,10 +159,11 @@ function toggleUI(open) {
     state.vaultOpen = open;
     // 2.5.1：新建文件夹重新加入工具栏（右键菜单入口保留）
     // 2.8.0：修改密码 / 操作记录 / 完整性体检 同为开柜后可用
-    const ids = ['btn-close', 'btn-add-part', 'btn-del-part', 'btn-import-file',
+    const ids = ['btn-close', 'btn-advanced', 'btn-add-part', 'btn-del-part', 'btn-import-file',
         'btn-import-folder', 'btn-newfolder', 'btn-extract-all', 'btn-defrag', 'btn-destroy',
         'btn-change-pwd', 'btn-audit', 'btn-verify', 'btn-duress', 'btn-file-key'];
     ids.forEach(id => { const el = $(id); if (el) el.disabled = !open; });
+    if (!open) $('advanced-menu').classList.add('hidden');
     $('btn-create').disabled = open;
     $('btn-open').disabled = open;
     const nav = $('nav');
@@ -621,6 +622,7 @@ function showInput(title, label, defaultValue, callback, isPassword, onCancel, o
     showDialog(title,
         `<label>${escapeHtml(label)}</label><input type="${type}" id="dlg-input" autocomplete="${ac}" value="${escapeAttr(defaultValue || '')}">` +
         (gen ? pwToolsHtml() : '') +
+        (opts && opts.extraHtml ? opts.extraHtml : '') +
         `<div id="dlg-input-error" style="color:#ff6666;font-size:12px;margin-top:4px;min-height:14px;"></div>` +
         // 2.8.0：开锁前提示位（get_lock_info 异步填充失败尝试次数）
         `<div id="dlg-lock-hint" style="color:#8a6d1a;font-size:12px;margin-top:2px;min-height:0;"></div>`,
@@ -981,7 +983,7 @@ let _busyCount = 0;
 function setBusy(on) {
     _busyCount += on ? 1 : -1;
     if (_busyCount < 0) _busyCount = 0;
-    const ids = ['btn-close', 'btn-add-part', 'btn-del-part', 'btn-import-file',
+    const ids = ['btn-close', 'btn-advanced', 'btn-add-part', 'btn-del-part', 'btn-import-file',
         'btn-import-folder', 'btn-newfolder', 'btn-extract-all', 'btn-defrag', 'btn-destroy',
         'btn-duress', 'btn-file-key',
         // 3.0.1（#37 修复）：长操作期间这三个键同样冻结（后端串行化兜底之外
@@ -1060,20 +1062,13 @@ async function navigateTo(vpath) {
     await listFolder(vpath);
 }
 
-async function createVault() {
-    // 3.0.0（H-1 审计修复）：保存对话框改由后端弹出并签发一次性令牌 ——
-    // 覆盖分支（目标已存在）在 create_vault 命令侧强制核对令牌，
-    // 被攻陷的 WebView 无法再绕过用户确认直接清零任意可写文件。
-    let picked;
-    try {
-        picked = data_of(await invoke('dialog_pick_save'));
-    } catch (e) {
-        showError(String(e));
-        return;
-    }
-    if (!picked || !picked.paths || picked.paths.length === 0) return;
-    const filePath = picked.paths[0];
-    const saveToken = picked.token;
+// 3.3.1：新建保险柜密码输入（含「使用文件密钥」勾选框）。
+// 主界面工具栏与启动弹窗「新建保险柜」共用，保证两条入口行为一致。
+function showCreateVaultPassword(filePath, saveToken, onCancel, onCreated) {
+    const extraHtml =
+        '<label class="create-fk-check"><input type="checkbox" id="dlg-use-file-key"> 使用文件密钥（二次密钥）</label>' +
+        '<div class="create-fk-hint">勾选后需选择一个本地文件作为二次密钥；以后打开本分区除主密码外还需提供该文件，' +
+        '丢失或内容改动后无法恢复。可在「高级功能 → 文件密钥」中生成随机密钥文件。</div>';
     showInput('创建保险柜', '输入主密码：', '', async (pwd) => {
         if (!pwd) {
             // 2.7.1 修复：空密码点确定不再静默关闭对话框 —— 内联提示并保留
@@ -1086,17 +1081,49 @@ async function createVault() {
             showInlineInputError('密码长度至少 12 位');
             return false;
         }
+        // 3.3.1：勾选后通过原生文件对话框选择二次密钥（不替换当前 HTML 对话框，
+        // 密码框与令牌均保留；取消选择时内联提示并允许重试）。
+        let fk = null;
+        const box = $('dlg-use-file-key');
+        if (box && box.checked) {
+            fk = await pickFileKey();
+            if (!fk) {
+                showInlineInputError('未选择文件密钥（已取消）');
+                return false;
+            }
+        }
         try {
-            await invoke('create_vault', { path: filePath, password: pwd, keyFilePath: null, token: saveToken });
-            toggleUI(true);
-            await listFolder('/');
-            setStatus('保险柜已创建');
+            await invoke('create_vault', {
+                path: filePath, password: pwd, keyFilePath: null, token: saveToken,
+                fileKeyPath: fk ? fk.path : null,
+                fileKeyToken: fk ? fk.token : null,
+            });
+            if (onCreated) await onCreated();
             return true;
         } catch (e) {
             showInlineInputError(String(e));
             return false; // R2 修复：内联错误，保留密码框重试
         }
-    }, true, null, { generate: true });
+    }, true, onCancel, { generate: true, extraHtml });
+}
+
+async function createVault() {
+    // 3.0.0（H-1 审计修复）：保存对话框改由后端弹出并签发一次性令牌 ——
+    // 覆盖分支（目标已存在）在 create_vault 命令侧强制核对令牌，
+    // 被攻陷的 WebView 无法再绕过用户确认直接清零任意可写文件。
+    let picked;
+    try {
+        picked = data_of(await invoke('dialog_pick_save'));
+    } catch (e) {
+        showError(String(e));
+        return;
+    }
+    if (!picked || !picked.paths || picked.paths.length === 0) return;
+    showCreateVaultPassword(picked.paths[0], picked.token, null, async () => {
+        toggleUI(true);
+        await listFolder('/');
+        setStatus('保险柜已创建');
+    });
 }
 
 async function openVault() {
@@ -1641,7 +1668,7 @@ function renderStartupList(items) {
     const list = $('startup-list');
     list.innerHTML = '';
     if (!items || items.length === 0) {
-        list.innerHTML = '<div class="sd-empty">当前目录下未发现保险柜文件<br>请选择「新建保险柜」或「打开其他保险柜」</div>';
+        list.innerHTML = '<div class="sd-empty">常用目录与 U 盘中未发现保险柜文件<br>请选择「新建保险柜」或「打开其他保险柜」</div>';
         return;
     }
     for (const it of items) {
@@ -1703,6 +1730,7 @@ function bindGlobalShortcuts() {
         if (key === 'Escape') {
             if (t && t.id === 'search-input') return; // 搜索框自行处理（清空并恢复目录）
             if (!$('ctx-menu').classList.contains('hidden')) { hideCtxMenu(); return; }
+            if (!$('advanced-menu').classList.contains('hidden')) { $('advanced-menu').classList.add('hidden'); return; }
             if (dialogOpen) { requestHideDialog(); return; }
             if (typing) { if (t) t.blur(); return; }
             if (!state.vaultOpen) return;
@@ -1794,11 +1822,27 @@ function bindEvents() {
     $('btn-extract-all').onclick = extractAllFiles;
     $('btn-defrag').onclick = defragmentVault;
     $('btn-destroy').onclick = destroyVault;
-    // 3.2.0：胁迫密码 / 文件密钥管理
-    $('btn-duress').onclick = manageDuress;
-    $('btn-file-key').onclick = manageFileKey;
-    $('btn-add-part').onclick = addPartition;
-    $('btn-del-part').onclick = removePartition;
+    // 3.3.1：「高级功能」下拉菜单（伪装分区 / 胁迫密码 / 文件密钥）
+    const advMenu = $('advanced-menu');
+    const hideAdvancedMenu = () => advMenu.classList.add('hidden');
+    $('btn-advanced').onclick = (e) => {
+        e.stopPropagation();
+        advMenu.classList.toggle('hidden');
+    };
+    document.addEventListener('click', (e) => {
+        if (advMenu.classList.contains('hidden')) return;
+        if (e.target && e.target.closest && e.target.closest('.advanced-wrap')) return;
+        hideAdvancedMenu();
+    });
+    // 3.2.0：胁迫密码 / 文件密钥管理（菜单项点击后自动收起菜单）
+    const advAction = (id, fn) => {
+        const el = $(id);
+        if (el) el.onclick = () => { hideAdvancedMenu(); fn(); };
+    };
+    advAction('btn-duress', manageDuress);
+    advAction('btn-file-key', manageFileKey);
+    advAction('btn-add-part', addPartition);
+    advAction('btn-del-part', removePartition);
     // 2.8.0：改密码 / 操作记录 / 完整性体检 / 设置
     $('btn-change-pwd').onclick = changePassword;
     $('btn-audit').onclick = showAuditLog;
@@ -1992,10 +2036,18 @@ function bindWindowControls() {
     };
     $('btn-maximize').onclick = async () => {
         try {
-            if (await appWindow.isMaximized()) await appWindow.unmaximize();
+            const max = await appWindow.isMaximized();
+            if (max) await appWindow.unmaximize();
             else await appWindow.maximize();
+            document.body.classList.toggle('window-maximized', !max);
         } catch (e) { console.warn('[LynVault] Window maximize failed:', e); }
     };
+    // 同步双击标题栏 / 系统贴靠等途径触发的最大化状态，避免最大化后仍显示缩放边缘手柄
+    window.addEventListener('resize', () => {
+        appWindow.isMaximized()
+            .then(max => document.body.classList.toggle('window-maximized', !!max))
+            .catch(() => {});
+    });
 }
 
 async function autoLockVault() {
@@ -2945,8 +2997,8 @@ function openVaultFromExternal(filePath) {
 // 2.4.1：silent 参数 —— 只填充列表不弹窗。用于「双击 .lyt 启动」场景的
 // 后台预扫描：用户取消密码输入回到启动弹窗时，列表已有内容。
 async function detectAndShowStartup(silent) {
-    // 并行扫描多个候选目录（桌面、文档、下载、主目录）
-    const candidates = ['$DESKTOP', '$DOCUMENT', '$DOWNLOAD', '$HOME'];
+    // 并行扫描多个候选目录（桌面、文档、下载、主目录、U 盘可移动磁盘）
+    const candidates = ['$DESKTOP', '$DOCUMENT', '$DOWNLOAD', '$HOME', '$REMOVABLE'];
     const results = await Promise.all(candidates.map(c =>
         invoke('scan_vault_files', { dir: c }).catch(() => [])
     ));
@@ -3042,36 +3094,18 @@ window.addEventListener('DOMContentLoaded', async () => {
             showStartupModal();
             return;
         }
-        // 进入密码输入流程
-        showInput('创建保险柜', '输入主密码：', '', async (pwd) => {
-            if (!pwd) {
-                _startupProcessing = false;
-                showStartupModal();
-                return true; // 空密码等同于取消，回到启动弹窗
-            }
-            // 3.3.0（V-03）：与 createVault 一致的前置长度校验
-            if ([...pwd].length < 12) {
-                showInlineInputError('密码长度至少 12 位');
-                return false;
-            }
-            try {
-                await invoke('create_vault', { path: filePath, password: pwd, keyFilePath: null, token: saveToken });
-                hideStartupModal();
-                toggleUI(true);
-                await listFolder('/');
-                setStatus('保险柜已创建');
-                _startupProcessing = false;
-                return true;
-            } catch (e) {
-                // R2 修复：内联错误，不销毁密码框
-                showInlineInputError(String(e));
-                return false; // 保留密码框重试
-            }
-        }, true, () => {
+        // 进入密码输入流程（与主界面共用「使用文件密钥」勾选框）
+        showCreateVaultPassword(filePath, saveToken, () => {
             // R1 修复：取消按钮，回到启动弹窗
             _startupProcessing = false;
             showStartupModal();
-        }, { generate: true });
+        }, async () => {
+            hideStartupModal();
+            toggleUI(true);
+            await listFolder('/');
+            setStatus('保险柜已创建');
+            _startupProcessing = false;
+        });
     };
     $('sd-open-other').onclick = async () => {
         if (_startupProcessing) return;

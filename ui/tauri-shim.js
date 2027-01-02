@@ -1,4 +1,4 @@
-// LynVault 3.3.0 — wry + tao 兼容层（在 app.js 之前加载）
+// LynVault 3.3.1 — wry + tao 兼容层（在 app.js 之前加载）
 //
 // 仅提供 app.js 实际使用的 window.__TAURI__ 子集：
 //   __TAURI__.core.invoke
@@ -97,6 +97,9 @@
                 return invoke('plugin:window|set_always_on_top', { value: !!v });
             },
             startDragging: function () { return invoke('plugin:window|start_dragging'); },
+            startResizeDrag: function (direction) {
+                return invoke('plugin:window|start_resize_drag', { direction: String(direction) });
+            },
             setSize: function (size) {
                 const w = size && (size.width !== undefined ? size.width : size.w);
                 const h = size && (size.height !== undefined ? size.height : size.h);
@@ -135,6 +138,22 @@
         },
     };
 
+    // ── 无边框窗口边缘拖拽缩放（data-window-resize="n|s|e|w|nw|ne|sw|se"）──
+    // WebView2 子窗口会吞掉系统对非客户区的命中测试，因此边缘手柄显式调用
+    // 后端 plugin:window|start_resize_drag，由 tao 对顶层 HWND 发起缩放拖拽。
+    document.addEventListener('mousedown', function (e) {
+        if (e.button !== 0) return;
+        const target = e.target;
+        if (!target || typeof target.closest !== 'function') return;
+        const handle = target.closest('[data-window-resize]');
+        if (!handle) return;
+        const dir = handle.getAttribute('data-window-resize');
+        if (!dir) return;
+        e.preventDefault();
+        e.stopPropagation();
+        invoke('plugin:window|start_resize_drag', { direction: dir }).catch(function () {});
+    }, true);
+
     // ── 无边框窗口拖拽区域（data-tauri-drag-region 兼容）──
     // Tauri 原生处理该属性；这里在捕获阶段模拟：按住非交互区域拖动窗口，
     // 双击切换最大化 / 还原；按钮、链接、输入框不触发。
@@ -157,6 +176,7 @@
         if (target.closest('button, a, input, select, textarea, [data-no-drag]')) return;
         invoke('plugin:window|is_maximized')
             .then(function (max) {
+                document.body.classList.toggle('window-maximized', !max);
                 return invoke(max ? 'plugin:window|unmaximize' : 'plugin:window|maximize');
             })
             .catch(function () {});

@@ -1,6 +1,6 @@
 # LynVault 技术详解
 
-面向安全研究者、审计人员与开发者的架构与实现说明。当前版本：**3.3.0**。
+面向安全研究者、审计人员与开发者的架构与实现说明。当前版本：**3.3.1**。
 
 | 文档 | 用途 |
 |---|---|
@@ -146,7 +146,7 @@ LynVault 是一个桌面端抗取证加密文件管理系统：保险柜为单�
 
 - **空闲自动锁定**：无鼠标/键盘操作满 2 分钟自动关闭保险柜并回到启动弹窗；触发时若有未保存的文本编辑，先走正常加密保存流程再关闭（不丢数据）。时长可在设置中调整（0 = 禁用）。**2.8.2 起后端兜底**：Rust 侧以 `GetLastInputInfo` 做系统级空闲检测（每 5 秒轮询），WebView 被后台节流或渲染进程挂起时前端定时器失效仍能锁定
 - **系统事件自动关闭**（Windows）：锁屏、睡眠（含合盖）、注销时立即关闭保险柜并回到启动弹窗
-- **防截屏**（Windows）：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` —— 本窗口不出现在截屏、录屏、远程共享画面中（Win10 2004+ 完全隐藏，旧系统显示为黑块；无法阻止物理拍摄）。默认开启，设置中可关
+- **防截屏**（Windows）：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` —— 本窗口不出现在截屏、录屏、远程共享画面中（Win10 2004+ 完全隐藏，旧系统显示为黑块；无法阻止物理拍摄）。默认开启，设置中可关；3.3.1 起每次开关后以 `GetWindowDisplayAffinity` 复核实际状态，关闭时强制 `WDA_NONE` 并在 DWM 缓存未刷新时触发 `SWP_FRAMECHANGED` 重试，且仅在应用成功后保存设置
 - **剪贴板保护**（Windows）：保险柜打开期间，任何程序放入剪贴板的内容被即时清空（含 Win10 1809+ 的 Win+V 剪贴板历史）；关闭保险柜后剪贴板自动恢复正常。已知副作用：开柜期间在其他软件里复制的内容同样被即时清空（这正是目的 —— 不留明文残留）
 
 ### 3.10 修改保险柜密码（2.8.0）
@@ -169,9 +169,9 @@ LynVault 是一个桌面端抗取证加密文件管理系统：保险柜为单�
 
 ### 3.12 启动检测与快速打开
 
-应用启动时会自动扫描常见目录（桌面、文档、下载、用户主目录）下的 `.lyt` / `.vault` 文件，弹出**不可关闭**的快速打开对话框：
+应用启动时会自动扫描常见目录（桌面、文档、下载、用户主目录）以及 **U 盘等可移动磁盘**（根目录及一层子目录，最多 64 个目录，跳过符号链接）下的 `.lyt` / `.vault` 文件，弹出**不可关闭**的快速打开对话框：
 
-- 列出所有检测到的保险柜文件（按修改时间倒序，显示名称、时间、大小）
+- 列出所有检测到的保险柜文件（按修改时间倒序，显示名称、时间、大小）；扫描目录仍走占位符白名单（`$DESKTOP` / `$DOCUMENT` / `$DOWNLOAD` / `$HOME` / `$REMOVABLE`），前端不能指定任意路径
 - **Magic bytes 校验**：仅显示头部 8 字节为 `PYVAULT4` 的真正 LynVault 文件，过滤掉其他工具（如 HashiCorp Vault、1Password）的同后缀文件，避免误识别和元数据泄露
 - 点击任一项直接进入密码输入流程，**密码错误时内联提示不销毁密码框**，支持原地重试
 - 提供「新建保险柜」和「打开其他保险柜」按钮，取消任何步骤都会回到启动弹窗（不卡死）
@@ -428,7 +428,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 | `load_file_content` | 安全加载文件内容 |
 | `update_file_content` | **文本编辑保存**（2.5.1）：加密追加新内容 → 索引落盘 → DoD 7-pass 覆写旧密文 |
 | `preview_office_file` | Office 文档预览（2.5.1：64 MiB 大小上限 + 工作表/行数/ZIP 条目数量上限；2.7.0：`password` 参数支持加密 docx/xlsx 的纯内存解密，未加密时传 `null`，已加密且无口令时返回 `OFFICE_ENCRYPTED` 哨兵） |
-| `scan_vault_files` | **扫描目录下的 .lyt 文件**（启动弹窗用） |
+| `scan_vault_files` | **扫描占位符目录下的 .lyt 文件**（启动弹窗用；`$REMOVABLE` 枚举 U 盘根目录及一层子目录） |
 | `check_vault_file` | **校验路径是否为 LynVault 保险柜**（扩展名 + magic bytes，拖放识别用） |
 | `get_launch_vault_arg` | **读取启动参数中的保险柜路径**（双击 .lyt 启动直达密码输入；读取即清除） |
 | `frontend_ready` | 前端就绪通知（单实例转发的打开请求等前端注册监听器后再发事件） |
@@ -455,7 +455,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 ## 7. 项目结构与源码地图
 
 ```
-LynVault 3.3.0/
+LynVault 3.3.1/
 ├── Cargo.toml                 # Workspace 根配置（3.2.0：[patch.crates-io] 指向 vendor/glib）
 ├── Cargo.lock
 ├── rust-toolchain.toml        # 工具链钉死（与 CI 一致，可复现构建）
@@ -526,7 +526,7 @@ LynVault 3.3.0/
 │           ├── fixtures/      # 3.0.0：v4/v5 兼容夹具（格式回归守卫）
 │           └── vault_integration.rs  # 集成测试（75 项；另有 lib 单元测试 44 项）
 └── ui/                        # 前端界面（vanilla JS，无构建步骤；编译期嵌入二进制）
-    ├── index.html             # 主界面（版本号与状态栏显示 3.3.0）
+    ├── index.html             # 主界面（版本号与状态栏显示 3.3.1）
     ├── styles.css             # 样式（五主题渐变）
     ├── smoke-check.js         # 前端脚本静态自检
     ├── tauri-shim.js          # 3.3.0：window.__TAURI__ 兼容层（core.invoke / event / window / dialog / opener）
@@ -555,7 +555,7 @@ LynVault 3.3.0/
 
 ### 9.1 GitHub Actions 自动发布
 
-`.github/workflows/release.yml` 在推送 `v*` tag（例如 `v3.3.0`）时并行构建六份发布产物与 `SHA256SUMS` 并自动上传到对应 GitHub Release：`LynVault-<版本>-win64.exe`、`LynVault-<版本>-win32.exe`、`LynVault-<版本>-win-portable.zip`（双 exe + LICENSE + README）、`LynVault_<版本>_amd64.deb`、`LynVault-<版本>-1.x86_64.rpm`、`LynVault_<版本>_linux-amd64.tar.gz`（二进制 + LICENSE + README）。也可在仓库 Actions 页手动触发「Release」（`workflow_dispatch`，仅产出 workflow artifact，不创建 Release）。版本号统一读自 `desktop/Cargo.toml`，工具链与 CI 同为 `1.96.0`，构建带 `--locked`；Linux 侧系统依赖由 `ubuntu-latest` 上的 apt 安装，**无需本地 WSL / Docker**；Release 正文从 `updates.md` 中精确匹配 `## <版本号>` 章节提取。
+`.github/workflows/release.yml` 在推送 `v*` tag（例如 `v3.3.1`）时并行构建六份发布产物与 `SHA256SUMS` 并自动上传到对应 GitHub Release：`LynVault-<版本>-win64.exe`、`LynVault-<版本>-win32.exe`、`LynVault-<版本>-win-portable.zip`（双 exe + LICENSE + README）、`LynVault_<版本>_amd64.deb`、`LynVault-<版本>-1.x86_64.rpm`、`LynVault_<版本>_linux-amd64.tar.gz`（二进制 + LICENSE + README）。也可在仓库 Actions 页手动触发「Release」（`workflow_dispatch`，仅产出 workflow artifact，不创建 Release）。版本号统一读自 `desktop/Cargo.toml`，工具链与 CI 同为 `1.96.0`，构建带 `--locked`；Linux 侧系统依赖由 `ubuntu-latest` 上的 apt 安装，**无需本地 WSL / Docker**；Release 正文从 `updates.md` 中精确匹配 `## <版本号>` 章节提取。
 
 ### 9.2 Windows
 

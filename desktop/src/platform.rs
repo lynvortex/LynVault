@@ -49,8 +49,42 @@ pub fn focus_main_window() {
     }
 }
 
+/// 读取窗口当前显示相关性（0 = WDA_NONE，即不防截屏）。
+#[cfg(windows)]
+fn current_affinity(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity;
+    let mut v = 0u32;
+    unsafe { GetWindowDisplayAffinity(hwnd, &mut v) }
+        .ok()
+        .map(|_| v)
+}
+
+/// 强制 DWM 重建窗口合成缓存 —— 某些 Win10/11 + WebView2 组合下，
+/// 仅调用 SetWindowDisplayAffinity(WDA_NONE) 返回成功但 DWM 仍沿用旧的
+/// 排除捕获状态，导致用户关闭防截屏后依然无法截屏。
+#[cfg(windows)]
+fn refresh_window_composition(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
 /// 从设置启用/关闭防截屏。返回值语义与 2.8.1 一致：
 /// 「请求的保护状态是否实际生效」。未创建窗口 / 非 Windows → false。
+/// 3.3.1 修复：调用后以 GetWindowDisplayAffinity 复核实际状态 —— 关闭时
+/// 必须是 WDA_NONE 才算成功，否则强制刷新 DWM 合成并重试，杜绝「开关已关
+/// 但窗口仍被排除在截屏之外」。
 pub fn apply_anti_screenshot(enable: bool) -> bool {
     #[cfg(windows)]
     {
@@ -63,25 +97,99 @@ pub fn apply_anti_screenshot(enable: bool) -> bool {
             return false;
         }
         let hwnd = HWND(raw);
-        let want = if enable {
+        if !enable {
+            // 先直接清除；若 DWM 缓存未刷新，先切 WDA_MONITOR 再清 WDA_NONE
+            // 并触发 SWP_FRAMECHANGED，最后以 GetWindowDisplayAffinity 复核。
+            for attempt in 0..2 {
+                if attempt == 1 {
+                    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_MONITOR) };
+                    refresh_window_composition(hwnd);
+                }
+                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+                if current_affinity(hwnd) == Some(WDA_NONE.0) {
+                    return true;
+                }
+                refresh_window_composition(hwnd);
+                let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+                if current_affinity(hwnd) == Some(WDA_NONE.0) {
+                    return true;
+                }
+            }
+            log::warn!("关闭防截屏失败：窗口显示相关性仍非 WDA_NONE");
+            return false;
+        }
+        // 启用：优先 WDA_EXCLUDEFROMCAPTURE，旧系统退化为 WDA_MONITOR
+        let want = if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+            && current_affinity(hwnd) == Some(WDA_EXCLUDEFROMCAPTURE.0)
+        {
             WDA_EXCLUDEFROMCAPTURE
         } else {
-            WDA_NONE
+            WDA_MONITOR
         };
-        if unsafe { SetWindowDisplayAffinity(hwnd, want) }.is_ok() {
-            return true;
+        if want == WDA_MONITOR {
+            let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_MONITOR) };
+            refresh_window_composition(hwnd);
         }
-        if enable {
-            // WDA_EXCLUDEFROMCAPTURE 需 Win10 2004+：退化为 WDA_MONITOR（截屏中变黑块）
-            unsafe { SetWindowDisplayAffinity(hwnd, WDA_MONITOR) }.is_ok()
-        } else {
-            false
-        }
+        current_affinity(hwnd) == Some(want.0)
     }
     #[cfg(not(windows))]
     {
         let _ = enable;
         false
+    }
+}
+
+/// 枚举本机可移动磁盘根目录（U 盘），供启动检测扫描 `.lyt` 使用。
+/// Windows：GetLogicalDrives 位图 + GetDriveTypeW == DRIVE_REMOVABLE；
+/// 非 Windows：检查常见的外置挂载点（/media/<user>、/run/media/<user>、/mnt、/Volumes）。
+pub fn removable_drive_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+        use windows::Win32::System::WindowsProgramming::DRIVE_REMOVABLE;
+        let mut roots = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for bit in 2..26 {
+            // 跳过 A: / B: 软驱位
+            if mask & (1u32 << bit) == 0 {
+                continue;
+            }
+            let letter = (b'A' + bit as u8) as char;
+            let wide: Vec<u16> = format!("{}:\\\0", letter).encode_utf16().collect();
+            if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } != DRIVE_REMOVABLE {
+                continue;
+            }
+            let path = PathBuf::from(format!("{}:\\", letter));
+            if path.is_dir() {
+                roots.push(path);
+            }
+        }
+        roots
+    }
+    #[cfg(not(windows))]
+    {
+        let mut roots = Vec::new();
+        let home = home_dir();
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(ref h) = home {
+            candidates.push(PathBuf::from("/media").join(h.file_name().unwrap_or_default()));
+            candidates.push(PathBuf::from("/run/media").join(h.file_name().unwrap_or_default()));
+        }
+        candidates.push(PathBuf::from("/mnt"));
+        candidates.push(PathBuf::from("/Volumes"));
+        for base in candidates {
+            let Ok(rd) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+        roots
     }
 }
 

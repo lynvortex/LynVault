@@ -3,13 +3,22 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>LynVault 3.3.0</title>
+    <title>LynVault 3.3.1</title>
     <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+    <!-- 3.3.1：无边框窗口边缘拖拽缩放手柄（透明 8px 边带，尺寸由后端限制在 480-3840 × 360-2160） -->
+    <div class="window-resize wr-n" data-window-resize="n"></div>
+    <div class="window-resize wr-s" data-window-resize="s"></div>
+    <div class="window-resize wr-w" data-window-resize="w"></div>
+    <div class="window-resize wr-e" data-window-resize="e"></div>
+    <div class="window-resize wr-nw" data-window-resize="nw"></div>
+    <div class="window-resize wr-ne" data-window-resize="ne"></div>
+    <div class="window-resize wr-sw" data-window-resize="sw"></div>
+    <div class="window-resize wr-se" data-window-resize="se"></div>
     <main id="app-shell">
         <header id="titlebar" data-tauri-drag-region>
-            <div class="app-brand" data-tauri-drag-region><span>LynVault</span></div>
+            <div class="app-brand" data-tauri-drag-region><img class="app-icon" src="/icon.png" alt="" draggable="false"><span>LynVault</span></div>
             <!-- 2.4.1：开源地址移到标题栏右侧（可点击，shell-open 打开浏览器）；不可拖拽，避免误触拖动窗口 -->
             <a id="repo-link" class="repo-link" href="https://github.com/lynvortex/LynVault" title="在浏览器中打开开源仓库" draggable="false">开源仓库 ↗</a>
             <div class="window-controls">
@@ -23,10 +32,19 @@
         <button id="btn-open">打开保险柜</button>
         <button id="btn-close" disabled>关闭保险柜</button>
         <span class="sep"></span>
-        <button id="btn-add-part" disabled>添加伪装分区</button>
-        <button id="btn-del-part" disabled>删除伪装分区</button>
-        <button id="btn-duress" disabled>胁迫密码…</button>
-        <button id="btn-file-key" disabled>文件密钥…</button>
+        <!-- 3.3.1：伪装分区 / 胁迫密码 / 文件密钥整合到「高级功能」下拉菜单；
+             保留原按钮 ID 以便既有事件绑定与冒烟测试继续生效 -->
+        <div class="advanced-wrap">
+            <button id="btn-advanced" disabled>高级功能 ▾</button>
+            <div id="advanced-menu" class="hidden">
+                <div class="adv-label">伪装分区</div>
+                <button id="btn-add-part" disabled>添加伪装分区</button>
+                <button id="btn-del-part" disabled>删除伪装分区</button>
+                <div class="adv-sep"></div>
+                <button id="btn-duress" disabled>胁迫密码…</button>
+                <button id="btn-file-key" disabled>文件密钥…</button>
+            </div>
+        </div>
         <span class="sep"></span>
         <button id="btn-import-file" disabled>导入文件</button>
         <button id="btn-import-folder" disabled>导入文件夹</button>
@@ -56,7 +74,7 @@
     <div id="file-list"></div>
 
     <!-- 2.4.1：开源地址已移至标题栏右侧；状态栏文案会被 setStatus 动态覆盖 -->
-    <div id="status-bar">©绘萤者 LynVault 3.3.0</div>
+    <div id="status-bar">©绘萤者 LynVault 3.3.1</div>
 
     <!-- 模态框 -->
     <div id="overlay" class="hidden"></div>

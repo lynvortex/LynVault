@@ -112,6 +112,18 @@ body {
     border-radius: 16px;
     background: linear-gradient(135deg, var(--grad-a) 0%, var(--grad-b) 48%, var(--grad-c) 100%);
 }
+/* 3.3.1：无边框窗口边缘拖拽缩放区 —— 位于 8px 透明边带，z-index 高于弹窗，
+   不与任何内容或对话框重叠；光标提示可缩放方向 */
+.window-resize { position: fixed; z-index: 500; }
+.wr-n { top: 0; left: 16px; right: 16px; height: 8px; cursor: n-resize; }
+.wr-s { bottom: 0; left: 16px; right: 16px; height: 8px; cursor: s-resize; }
+.wr-w { left: 0; top: 16px; bottom: 16px; width: 8px; cursor: w-resize; }
+.wr-e { right: 0; top: 16px; bottom: 16px; width: 8px; cursor: e-resize; }
+.wr-nw { top: 0; left: 0; width: 16px; height: 16px; cursor: nw-resize; }
+.wr-ne { top: 0; right: 0; width: 16px; height: 16px; cursor: ne-resize; }
+.wr-sw { bottom: 0; left: 0; width: 16px; height: 16px; cursor: sw-resize; }
+.wr-se { bottom: 0; right: 0; width: 16px; height: 16px; cursor: se-resize; }
+body.window-maximized .window-resize { display: none; }
 #titlebar {
     display: flex;
     align-items: center;
@@ -122,6 +134,8 @@ body {
     background: rgba(255, 255, 255, 0.42);
 }
 .app-brand { display: flex; align-items: center; gap: 7px; color: #31546a; font-size: 12px; font-weight: 650; }
+/* 3.3.1：软件名称左侧圆角图标（与 36px 标题栏视觉协调） */
+.app-brand .app-icon { width: 20px; height: 20px; flex-shrink: 0; border-radius: 6px; display: block; }
 /* 2.4.1：开源地址链接（标题栏右侧，紧邻窗口控制按钮前）。
    margin-left:auto 把它推到最右；标题栏整体是 space-between 布局，
    auto margin 吸收全部剩余空间后链接与窗口按钮一起靠右。 */
@@ -390,6 +404,51 @@ body.has-modal #status-bar { filter: grayscale(0.55) brightness(0.76); pointer-e
 #ctx-menu div:hover { background: linear-gradient(100deg, var(--ctx-hover-1), var(--ctx-hover-2)); }
 #ctx-menu .ctx-sep { height: 1px; margin: 4px 5px; padding: 0; background: rgba(84, 113, 139, 0.15); cursor: default; }
 #ctx-menu .danger { color: var(--danger); }
+/* 3.3.1：高级功能下拉菜单（伪装分区 / 胁迫密码 / 文件密钥） */
+.advanced-wrap { position: relative; display: inline-flex; }
+#advanced-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    z-index: 250;
+    min-width: 158px;
+    padding: 5px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.96);
+    box-shadow: 0 14px 30px rgba(29, 63, 91, 0.2);
+    backdrop-filter: blur(18px);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+#advanced-menu.hidden { display: none; }
+#advanced-menu .adv-label { padding: 4px 10px 2px; font-size: 11px; color: var(--muted); }
+#advanced-menu button {
+    text-align: left;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink);
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+#advanced-menu button:hover:not(:disabled) { background: linear-gradient(100deg, var(--ctx-hover-1), var(--ctx-hover-2)); }
+#advanced-menu button:disabled { opacity: 0.45; cursor: default; }
+#advanced-menu .adv-sep { height: 1px; margin: 3px 5px; background: rgba(84, 113, 139, 0.15); }
+/* 3.3.1：新建保险柜「使用文件密钥」勾选框 */
+.create-fk-check {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 10px;
+    font-size: 12px;
+    color: #42586c;
+    cursor: pointer;
+}
+.create-fk-check input { cursor: pointer; }
+.create-fk-hint { margin-top: 3px; font-size: 11px; color: var(--muted); }
 ::-webkit-scrollbar { width: 10px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 8px; background: rgba(103, 139, 164, 0.45); background-clip: padding-box; }

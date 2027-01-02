@@ -33,7 +33,7 @@ use std::sync::Arc;
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
-use tao::window::{Window, WindowBuilder};
+use tao::window::{ResizeDirection, Window, WindowBuilder};
 #[cfg(windows)]
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use wry::{WebContext, WebView, WebViewBuilder};
@@ -429,9 +429,14 @@ fn create_main_window(
 ) -> Result<(Window, WebView), String> {
     // mut 仅在 Windows 分支调整无边框阴影时使用
     #[cfg_attr(not(windows), allow(unused_mut))]
+    // 3.3.1：无边框窗口同样允许在合理范围内自由拖动缩放 —— 与
+    // settings::Settings::sanitized / 前端设置表单的 480-3840 × 360-2160 边界一致，
+    // 保证既有配置文件中的窗口尺寸不会被启动时的约束截断。
     let mut builder = WindowBuilder::new()
         .with_title(format!("LynVault {}", APP_VERSION))
         .with_inner_size(LogicalSize::new(width, height))
+        .with_min_inner_size(LogicalSize::new(480.0, 360.0))
+        .with_max_inner_size(LogicalSize::new(3840.0, 2160.0))
         .with_resizable(true)
         .with_decorations(false)
         .with_transparent(transparent)
@@ -522,6 +527,24 @@ fn handle_window_op(
         }
         WindowOp::StartDragging => {
             let _ = window.drag_window();
+            bridge::respond(id, Ok(serde_json::Value::Null));
+        }
+        // 3.3.1：WebView2 子窗口截获了 Windows 的非客户区命中测试，
+        // 无边框窗口单靠 WS_THICKFRAME 无法拖动改尺寸；由前端边缘手柄
+        // 发起本命令，直接让 tao 对顶层 HWND 启动系统级缩放拖拽。
+        WindowOp::StartResizeDrag(direction) => {
+            let dir = match direction.as_str() {
+                "n" => ResizeDirection::North,
+                "s" => ResizeDirection::South,
+                "e" => ResizeDirection::East,
+                "w" => ResizeDirection::West,
+                "nw" => ResizeDirection::NorthWest,
+                "ne" => ResizeDirection::NorthEast,
+                "sw" => ResizeDirection::SouthWest,
+                "se" => ResizeDirection::SouthEast,
+                _ => ResizeDirection::SouthEast,
+            };
+            let _ = window.drag_resize_window(dir);
             bridge::respond(id, Ok(serde_json::Value::Null));
         }
         WindowOp::Show => {

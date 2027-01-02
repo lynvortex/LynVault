@@ -1,11 +1,30 @@
 # LynVault 更新日志
 
-按版本倒序记录。当前版本：**3.3.0**。
+按版本倒序记录。当前版本：**3.3.1**。
 
-> **发布工作流约定**：`.github/workflows/release.yml` 在推送 `v*` tag 时，按 `## <版本号>` **精确匹配**本文件中的版本章节（例如 `## 3.3.0`），将该章节至下一个 `## ` 之间的内容作为 GitHub Release 正文。
+> **发布工作流约定**：`.github/workflows/release.yml` 在推送 `v*` tag 时，按 `## <版本号>` **精确匹配**本文件中的版本章节（例如 `## 3.3.1`），将该章节至下一个 `## ` 之间的内容作为 GitHub Release 正文。
 > 新增版本时请在文件最上方追加一个只含版本号的 `## X.Y.Z` 标题，章节内部使用 `###` / `####` 与表格；不要把其他文字写进版本标题行，否则发布工作流无法提取。
 
 ---
+
+## 3.3.1
+
+本版本为**界面交互与启动检测修复版**，**保险柜格式（v4/v5/v6）、加密参数、配置文件格式与已保存数据完全兼容，无迁移**。
+
+| 类别 | 内容 |
+|---|---|
+| 窗口自由缩放 | 主窗口设置 480-3840 × 360-2160 的最小/最大尺寸约束（与设置表单边界一致）；新增 `plugin:window|start_resize_drag` 与 8 个边缘拖拽手柄，绕过 WebView2 子窗口对非客户区命中测试的截获，实现无边框窗口四边四角拖动改尺寸；最大化时隐藏边缘手柄 |
+| 防截屏开关修复 | `platform::apply_anti_screenshot` 调用后以 `GetWindowDisplayAffinity` 复核实际状态；关闭时强制 `WDA_NONE` 并在 DWM 缓存未刷新时切 `WDA_MONITOR` + `SWP_FRAMECHANGED` 重试；设置先应用并复核成功再落盘，避免「开关已关但窗口仍被排除在截屏之外」；非 Windows 不再误报保存失败 |
+| 新建保险柜文件密钥 | 主界面新建密码框与启动弹窗新建流程、egui 新建页均新增「使用文件密钥」勾选框：勾选后经原生文件对话框选择二次密钥，复用既有 `enable_file_key_2fa` 头部重包与 IPC 令牌机制，零格式变更；同时补齐 `Vault::create` 未同步内存挑战盐的缺陷（新柜立即启用二因子时不再把头部随机盐覆写成全零） |
+| 高级功能菜单 | 工具栏「添加伪装分区 / 删除伪装分区 / 胁迫密码… / 文件密钥…」合并进「高级功能 ▾」下拉菜单；保留原按钮 ID 与业务处理函数，禁用态与 Esc / 点击外部收起同步 |
+| 圆角图标 | 应用图标（icon.png / icon.ico / Linux 各尺寸 PNG）统一处理为透明圆角抗锯齿样式；前端资源白名单新增 `/icon.png`，标题栏「LynVault」名称左侧放置 20×20 圆角图标，与 36px 标题栏视觉协调 |
+| 启动检测支持 U 盘 | 新增 `$REMOVABLE` 扫描占位符白名单（后端枚举本机 `DRIVE_REMOVABLE` 盘符 / 非 Windows 常见挂载点），扫描 U 盘根目录及一层子目录（上限 64 个目录、跳过符号链接、保留 magic bytes 校验），主界面启动检测与 egui 启动扫描均纳入 U 盘 |
+
+版本号统一为 `3.3.1`：`desktop/Cargo.toml`（唯一来源，打包脚本 / CI / Windows VERSIONINFO 由此派生）、`crates/vault-core/Cargo.toml`、`ui/index.html`（标题与状态栏）、`ui/app.js` 与 `ui/tauri-shim.js` 文件头、`README.md`、`details.md` 与 `Cargo.lock`。
+
+**验证状态**
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`（159 项全部通过，含新增窗口缩放方向白名单、图标资源、`$REMOVABLE` 白名单与「带文件密钥新建保险柜」端到端回归）、`node --check` 与 `ui/smoke-check.js`：全部通过。
+- 真实 Windows 桌面拖拽缩放 / 截屏开关 / U 盘插拔交互需人工确认。
 
 ## 3.3.0
 

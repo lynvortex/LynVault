@@ -343,6 +343,9 @@ pub async fn create_vault(
     mut password: String,
     key_file_path: Option<String>,
     token: Option<String>,
+    // 3.3.1：新建时勾选「使用文件密钥」选中的二次密钥文件（可选）
+    file_key_path: Option<String>,
+    file_key_token: Option<String>,
 ) -> Result<(), String> {
     run_blocking(&state, "create_vault", move |state| {
         // 2.8.1：冷却检查移入内层闭包 —— 旧实现它在零化作用域之外 `?` 提前返回，
@@ -364,6 +367,16 @@ pub async fn create_vault(
                 return Err("密码长度至少 12 位".into());
             }
             let key_data = load_key_file(&key_file_path)?;
+            // 3.3.1：勾选「使用文件密钥」时，先核验文件密钥的原生对话框令牌，
+            // 再消费保险柜保存令牌 —— 避免令牌错误留下未启用二因子的孤儿柜。
+            let fk_path = match file_key_path {
+                Some(p) => {
+                    let fk_token = file_key_token.as_deref().ok_or("缺少文件密钥对话框令牌")?;
+                    verify_dialog_paths(fk_token, std::slice::from_ref(&p))?;
+                    Some(p)
+                }
+                None => None,
+            };
             let created: Result<(), String> = (|| {
                 let token = token
                     .as_deref()
@@ -375,6 +388,19 @@ pub async fn create_vault(
                 vault
                     .create(Path::new(&path), &password, key_data.as_deref())
                     .map_err(|e| e.to_string())?;
+                // 3.3.1：复用既有 enable_file_key_2fa 头部重包机制启用二因子 ——
+                // 零格式变更、与「文件密钥…」管理入口生成的保险柜完全兼容。
+                let fk_resp = match fk_path {
+                    Some(ref p) => {
+                        let salt = vault.file_key_challenge_salt().map_err(|e| e.to_string())?;
+                        let resp = compute_file_key_response(p, &salt)?;
+                        vault
+                            .enable_file_key_2fa(&password, key_data.as_deref(), &resp)
+                            .map_err(|e| e.to_string())?;
+                        Some(resp)
+                    }
+                    None => None,
+                };
                 let mut guard = lock_vault(state)?;
                 // 3.0.1（#11 修复）：顶替已打开会话前先正常关闭旧会话并作废
                 // 媒体令牌 —— 与 open_vault 的 L-10/F16 不变量对齐（旧实现直接
@@ -383,7 +409,10 @@ pub async fn create_vault(
                     old.close();
                 }
                 *guard = Some(vault);
-                clear_session_file_key_response();
+                match fk_resp {
+                    Some(resp) => set_session_file_key_response(resp),
+                    None => clear_session_file_key_response(),
+                }
                 // 2.8.0：保险柜已打开 → 启动剪贴板保护（开柜期间即时清空）
                 crate::clipboard_guard::start();
                 // 3.0.0（优化2）：新会话作废旧媒体令牌
@@ -2306,18 +2335,22 @@ pub async fn save_settings(
                     .verify_current_password(pwd, None, fk.as_deref())
                     .map_err(|_| "当前分区密码不正确，安全设置未更改".to_string())?;
             }
+            // 3.3.1 修复：先应用并复核防截屏实际状态，再持久化设置。
+            // 旧实现先保存后应用，关闭防截屏时若 WDA_NONE 未真正生效，
+            // 配置已写成 false 而窗口仍被排除在截屏之外，用户反复切换无效。
+            #[cfg(windows)]
+            if !crate::platform::apply_anti_screenshot(s.anti_screenshot) {
+                return Err(if s.anti_screenshot {
+                    "防截屏保护开启失败（系统不支持或窗口句柄异常），设置未保存"
+                } else {
+                    "关闭防截屏失败：窗口仍受截屏保护，设置未保存（可重试或重启程序）"
+                }
+                .into());
+            }
             match crate::settings::active_config_path() {
                 Some(path) => crate::settings::save_at(&path, &s)?,
                 // 3.2.1：未启用持久化也允许直接调整设置，只存进程内、不写盘
                 None => crate::settings::set_session_settings(s.clone()),
-            }
-            // 防截屏开关即时生效（主题 / 自动锁定时长由前端即时应用）。
-            // 2.8.1：应用失败向上传播 —— 旧实现静默吞掉，用户切开关失败也显示成功
-            if !crate::platform::apply_anti_screenshot(s.anti_screenshot) {
-                return Err(
-                    "设置已生效，但防截屏开关应用失败（系统可能不支持，重启后仍以保存值为准）"
-                        .into(),
-                );
             }
             Ok(())
         })();
@@ -2354,69 +2387,91 @@ pub fn system_lock_vault(state: &Arc<AppState>) -> Result<(), String> {
 
 // ───────────────── 启动检测：扫描目录下的保险柜文件 ─────────────────
 
+/// 扫描单个目录（非递归）下的 .lyt / .vault 文件，仅普通文件、跳过符号链接、
+/// 经 magic bytes 校验。供启动检测各候选目录复用。
+fn collect_vault_files_in(
+    dir: &std::path::Path,
+    out: &mut Vec<(std::path::PathBuf, std::time::SystemTime, u64)>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        // 仅扫描普通文件，跳过符号链接防止被利用
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        // 后缀检查：.lyt 或 .vault（兼容旧版）
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        if ext != "lyt" && ext != "vault" {
+            continue;
+        }
+        // N6 修复：验证 magic bytes，避免误识别其他工具的同后缀文件
+        // （如 HashiCorp Vault、1Password 等）
+        if !vault_core::is_vault_file(&path) {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        out.push((path, mtime, meta.len()));
+    }
+}
+
 /// 扫描指定目录下（非递归）的 .lyt / .vault 文件，返回文件名列表（按修改时间倒序）。
 /// 用于启动时的快速打开弹窗。
 ///
-/// `dir` 参数只支持 Tauri 路径变量占位符：`$DESKTOP` / `$DOCUMENT` /
-/// `$DOWNLOAD` / `$HOME`，由后端解析为实际目录。
+/// `dir` 参数只支持占位符白名单：`$DESKTOP` / `$DOCUMENT` / `$DOWNLOAD` /
+/// `$HOME` / `$REMOVABLE`（3.3.1 新增：本机 U 盘可移动磁盘根目录）。
 /// 3.0.1（F11 整理）：删除「绝对路径：直接使用」的过时说明 —— 该分支已在
 /// 3.0.0 L1 审计修复中移除（任意目录扫描是保险柜清单枚举原语）。
 ///
 /// 2.4.1（P0-1）：目录扫描移入阻塞线程池（网络驱动器/大目录不会冻结 UI）。
 pub async fn scan_vault_files(dir: String) -> Result<Vec<serde_json::Value>, String> {
     catch("scan_vault_files", || {
-        // 解析 Tauri 路径变量占位符。
-        // 3.0.0（M-1 审计修复）：占位符白名单 —— 任意目录参数等于给攻陷方一张
-        //「磁盘上有哪些保险柜」的完整清单（路径 + mtime + 大小）—— 只放行
-        // 四个既定扫描位置。L1（审计修复）：删除绝对路径分支 —— 该分支无
-        // 前端调用方（「打开其他保险柜」走前端系统对话框），是被攻陷
-        // WebView 的任意目录保险柜清单枚举原语，属纯攻击面死代码。
-        // 3.0.0（Tauri 2）：api::path → AppHandle::path()（Result 语义，失败视为目录不存在）
-        let resolved_dir = match dir.as_str() {
-            "$DESKTOP" | "$DOCUMENT" | "$DOWNLOAD" | "$HOME" => crate::platform::known_dir(&dir),
+        // 占位符白名单 —— 任意目录参数等于给攻陷方一张「磁盘上有哪些保险柜」
+        // 的完整清单（路径 + mtime + 大小）—— 只放行既定扫描位置；
+        // $REMOVABLE 由后端枚举系统可移动盘符，前端仍无法指定任意路径。
+        let dirs: Vec<std::path::PathBuf> = match dir.as_str() {
+            "$DESKTOP" | "$DOCUMENT" | "$DOWNLOAD" | "$HOME" => {
+                crate::platform::known_dir(&dir).into_iter().collect()
+            }
+            "$REMOVABLE" => crate::platform::removable_drive_roots(),
             _ => return Err("不支持的扫描目录（仅允许系统常用位置）".into()),
         };
-        let dir_path = match resolved_dir {
-            Some(p) => p,
-            None => return Ok(Vec::new()),
-        };
-        if !dir_path.is_dir() {
-            return Ok(Vec::new());
-        }
         let mut entries: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = Vec::new();
-        for entry in std::fs::read_dir(&dir_path).map_err(|e| e.to_string())? {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let path = entry.path();
-            // 仅扫描普通文件，跳过符号链接防止被利用
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if meta.file_type().is_symlink() {
+        let removable = dir == "$REMOVABLE";
+        for dir_path in dirs {
+            if !dir_path.is_dir() {
                 continue;
             }
-            if !meta.file_type().is_file() {
-                continue;
+            collect_vault_files_in(&dir_path, &mut entries);
+            if removable {
+                // U 盘常把保险柜放在一级子目录：额外扫描一层（上限 64 个目录，
+                // 避免慢速介质上的大目录树阻塞启动检测）；符号链接目录不跟随。
+                let mut scanned = 0usize;
+                if let Ok(rd) = std::fs::read_dir(&dir_path) {
+                    for entry in rd.flatten() {
+                        if scanned >= 64 {
+                            break;
+                        }
+                        let sub = entry.path();
+                        if let Ok(meta) = std::fs::symlink_metadata(&sub) {
+                            if meta.file_type().is_dir() {
+                                scanned += 1;
+                                collect_vault_files_in(&sub, &mut entries);
+                            }
+                        }
+                    }
+                }
             }
-            // 后缀检查：.lyt 或 .vault（兼容旧版）
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_lowercase())
-                .unwrap_or_default();
-            if ext != "lyt" && ext != "vault" {
-                continue;
-            }
-            // N6 修复：验证 magic bytes，避免误识别其他工具的同后缀文件
-            // （如 HashiCorp Vault、1Password 等）
-            if !vault_core::is_vault_file(&path) {
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            entries.push((path, mtime, meta.len()));
         }
         // 按修改时间倒序（最新在前）
         entries.sort_by_key(|e| std::cmp::Reverse(e.1)); // 2.8.1：修改时间倒序
@@ -2547,6 +2602,7 @@ mod tests {
     //! 这一信任模型的唯一执行点，此前零测试。
 
     use super::*;
+    use std::future::Future;
 
     #[test]
     fn dialog_token_is_one_shot_and_path_bound() {
@@ -2608,6 +2664,88 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn scan_vault_files_whitelist_allows_removable() {
+        let poll = |dir: String| {
+            let fut = scan_vault_files(dir);
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(r) => r,
+                std::task::Poll::Pending => panic!("scan_vault_files 不应 Pending"),
+            }
+        };
+        // 任意路径仍被拒绝（保持 3.0.0 M-1 占位符白名单语义）
+        assert!(poll("C:\\arbitrary\\dir".into()).is_err());
+        assert!(poll("$REMOVABLE".into()).is_ok());
+        assert!(poll("$DESKTOP".into()).is_ok());
+    }
+
+    #[test]
+    fn create_vault_with_file_key_2fa_enables_second_factor() {
+        fn poll<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(v) => return v,
+                    std::task::Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        }
+        let dir = tmp_test_dir("create-fk");
+        let vault_path = dir.join("with-fk.lyt");
+        let key_path = dir.join("factor.key");
+        std::fs::write(&key_path, b"a-local-file-as-second-factor").unwrap();
+        let vp = vault_path.to_string_lossy().into_owned();
+        let kp = key_path.to_string_lossy().into_owned();
+        let vt = register_dialog_paths(vec![vp.clone()]).unwrap();
+        let kt = register_dialog_paths(vec![kp.clone()]).unwrap();
+        let state = Arc::new(AppState::new());
+        poll(create_vault(
+            state.clone(),
+            vp.clone(),
+            "correct-horse-battery".into(),
+            None,
+            Some(vt),
+            Some(kp.clone()),
+            Some(kt),
+        ))
+        .expect("带文件密钥创建保险柜失败");
+        let status = poll(file_key_status(state.clone())).unwrap();
+        assert_eq!(status["enabled"], true, "应已启用文件密钥二因子");
+        assert_eq!(status["ready"], true, "会话响应应已就绪");
+        poll(close_vault(state)).unwrap(); // 释放独占锁，模拟新会话打开
+
+        // 新会话仅凭主密码无法打开；提供同一文件密钥后可打开
+        let state2 = Arc::new(AppState::new());
+        assert!(poll(open_vault(
+            state2.clone(),
+            vp.clone(),
+            "correct-horse-battery".into(),
+            None,
+            Some(false),
+            None,
+            None,
+        ))
+        .is_err());
+        let kt2 = register_dialog_paths(vec![kp.clone()]).unwrap();
+        let state3 = Arc::new(AppState::new());
+        poll(open_vault(
+            state3.clone(),
+            vp.clone(),
+            "correct-horse-battery".into(),
+            None,
+            Some(true),
+            Some(kp.clone()),
+            Some(kt2),
+        ))
+        .expect("凭主密码 + 文件密钥应能打开");
+        let status2 = poll(file_key_status(state3)).unwrap();
+        assert_eq!(status2["enabled"], true);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

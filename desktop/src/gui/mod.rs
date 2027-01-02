@@ -430,6 +430,8 @@ pub fn op_create(
     path: String,
     password: String,
     key_file: Option<String>,
+    use_file_key: bool,
+    file_key: Option<String>,
 ) -> BusyOp {
     spawn_busy(OpKind::Create, "正在创建保险柜", move |tx| {
         let result = (|| -> Result<(), String> {
@@ -441,6 +443,18 @@ pub fn op_create(
             let mut vault = Vault::default();
             match vault.create(Path::new(&path), &password, key_data.as_deref()) {
                 Ok(()) => {
+                    // 3.3.1：新建时勾选「使用文件密钥」→ 复用既有头部重包机制启用二因子
+                    let fk_resp = if use_file_key {
+                        let fk_path = file_key.as_deref().ok_or("请先选择文件密钥")?;
+                        let salt = vault.file_key_challenge_salt().map_err(|e| e.to_string())?;
+                        let resp = crate::commands::compute_file_key_response(fk_path, &salt)?;
+                        vault
+                            .enable_file_key_2fa(&password, key_data.as_deref(), &resp)
+                            .map_err(|e| e.to_string())?;
+                        Some(resp)
+                    } else {
+                        None
+                    };
                     {
                         let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                         // 3.3.0（V-27）：替换旧会话前安全关闭（审计落盘 + 密钥清零）
@@ -449,7 +463,10 @@ pub fn op_create(
                         }
                         *guard = Some(vault);
                     }
-                    crate::commands::clear_session_file_key_response();
+                    match fk_resp {
+                        Some(resp) => crate::commands::set_session_file_key_response(resp),
+                        None => crate::commands::clear_session_file_key_response(),
+                    }
                     media_proxy::stop();
                     crate::commands::media::clear_media_tokens();
                     crate::clipboard_guard::start();
@@ -1419,6 +1436,16 @@ pub fn op_settings_save(
             s.window_height = window_height as f64;
             s.wipe_source_after_import = wipe_source_after_import;
             let s = s.sanitized();
+            // 3.3.1：先应用并复核防截屏状态再落盘（与主界面 save_settings 同语义）
+            #[cfg(windows)]
+            if !crate::platform::apply_anti_screenshot(s.anti_screenshot) {
+                return Err(if s.anti_screenshot {
+                    "防截屏保护开启失败（系统不支持或窗口句柄异常），设置未保存"
+                } else {
+                    "关闭防截屏失败：窗口仍受截屏保护，设置未保存（可重试或重启程序）"
+                }
+                .into());
+            }
             match enable_at {
                 Some(loc) => {
                     crate::settings::save_to(loc, &s)?;

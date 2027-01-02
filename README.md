@@ -1,8 +1,8 @@
-# LynVault 3.3.0
+# LynVault 3.3.1
 
 抗取证加密保险柜 —— 单文件 `.lyt`、伪装分区、零明文落盘的桌面端加密文件管理系统。
 
-**当前版本 3.3.0**：导入后擦除源文件（可选、默认关闭）、口令与随机密钥文件生成、主界面键盘快捷键、Windows 托盘与全局锁柜热键 `Ctrl+Alt+L`、文本内容搜索（按需解密、不落盘），以及 33 项代码审查问题的修复。**保险柜格式与 3.2.1 完全一致，可直接升级。**
+**当前版本 3.3.1**：窗口边缘自由缩放、防截屏关闭失效修复、新建保险柜「使用文件密钥」勾选框、伪装分区 / 胁迫密码 / 文件密钥整合为「高级功能」菜单、透明圆角图标与标题栏图标、启动检测支持 U 盘；并继承 3.3.0 的导入后擦除源文件、口令与随机密钥文件生成、键盘快捷键、Windows 托盘与全局锁柜热键 `Ctrl+Alt+L`、文本内容搜索及 33 项审查修复。**保险柜格式与 3.2.1 完全一致，可直接升级。**
 
 ## 核心能力
 
@@ -18,8 +18,8 @@
 
 | 平台 | 要求 | 运行 / 安装 |
 |---|---|---|
-| Windows | Win10 1803+，WebView2 Runtime | 直接运行 `LynVault-3.3.0-win64.exe`（或 `-win32.exe`），单文件免安装 |
-| Linux | Debian/Ubuntu 或 Fedora/RHEL x86_64，安装后自动解析 `libwebkit2gtk-4.1-0` / `libgtk-3-0` | `sudo dpkg -i LynVault_3.3.0_amd64.deb` 或 `sudo rpm -Uvh LynVault-3.3.0-1.x86_64.rpm` |
+| Windows | Win10 1803+，WebView2 Runtime | 直接运行 `LynVault-3.3.1-win64.exe`（或 `-win32.exe`），单文件免安装 |
+| Linux | Debian/Ubuntu 或 Fedora/RHEL x86_64，安装后自动解析 `libwebkit2gtk-4.1-0` / `libgtk-3-0` | `sudo dpkg -i LynVault_3.3.1_amd64.deb` 或 `sudo rpm -Uvh LynVault-3.3.1-1.x86_64.rpm` |
 
 源码构建（工具链由 `rust-toolchain.toml` 钉死，依赖由 `Cargo.lock` 锁定）：
 
@@ -50,7 +50,7 @@ cargo run -p LynVault --release -- --gui   # egui 备用界面
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace               # 156 项通过
+cargo test --workspace               # 159 项通过
 node --check ui/app.js && node ui/smoke-check.js
 cargo deny check licenses bans sources
 ```

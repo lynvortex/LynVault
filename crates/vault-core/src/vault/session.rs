@@ -239,6 +239,11 @@ impl Vault {
         self.format_version = VERSION_V6;
         self.data_key = Some(LockedKey::new(*data_key)); // Zeroizing 解包 → 装箱驻留
         self.salt = vault_salt;
+        // 3.3.1 修复：create 已为本柜生成随机文件密钥挑战盐并写入头部，
+        // 但此前未同步到内存字段（默认全零）—— 新建后立即启用二因子时
+        // update_header 会把头部的随机盐覆盖成全零。此处补齐同步，与
+        // open_and_authenticate 从头部读取盐的行为一致（零格式变更）。
+        self.file_key_salt = file_key_salt;
         self.enc_key = Some(LockedKey::new(keys.enc_key));
         self.auth_key = Some(LockedKey::new(keys.auth_key));
         self.sign_key = Some(LockedKey::new(keys.sign_key));

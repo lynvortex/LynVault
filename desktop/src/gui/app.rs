@@ -406,6 +406,25 @@ impl LynVaultApp {
                 for d in scan_candidate_dirs() {
                     found.extend(scan_vaults_in(&d.0));
                 }
+                // 3.3.1：启动检测同时扫描 U 盘（可移动磁盘根目录 + 一层子目录）
+                for root in crate::platform::removable_drive_roots() {
+                    found.extend(scan_vaults_in(&root));
+                    let mut scanned = 0usize;
+                    if let Ok(rd) = std::fs::read_dir(&root) {
+                        for entry in rd.flatten() {
+                            if scanned >= 64 {
+                                break;
+                            }
+                            let sub = entry.path();
+                            if let Ok(meta) = std::fs::symlink_metadata(&sub) {
+                                if meta.file_type().is_dir() {
+                                    scanned += 1;
+                                    found.extend(scan_vaults_in(&sub));
+                                }
+                            }
+                        }
+                    }
+                }
                 found.sort_by_key(|s| std::cmp::Reverse(s.mtime));
                 found.dedup_by(|a, b| a.path == b.path);
                 let _ = tx.send(found);
@@ -1304,7 +1323,7 @@ impl LynVaultApp {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                egui::RichText::new("正在扫描常用目录…")
+                                egui::RichText::new("正在扫描常用目录与 U 盘…")
                                     .size(12.0)
                                     .color(theme::MUTED),
                             );
@@ -1314,7 +1333,7 @@ impl LynVaultApp {
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 egui::RichText::new(
-                                    "未在常用目录（桌面 / 文档 / 下载 / 主目录）发现保险柜",
+                                    "未在常用目录（桌面 / 文档 / 下载 / 主目录 / U 盘）发现保险柜",
                                 )
                                 .size(12.0)
                                 .color(theme::MUTED_LIGHT),
@@ -1498,7 +1517,8 @@ impl LynVaultApp {
                     });
                     ui.end_row();
 
-                    if !is_new {
+                    {
+                        // 3.3.1：新建保险柜同样提供「使用文件密钥」勾选框（与文件密钥二因子同源）
                         ui.label(
                             egui::RichText::new("文件密钥")
                                 .size(12.0)
@@ -1536,7 +1556,14 @@ impl LynVaultApp {
                                 self.file_key = None;
                                 self.use_file_key = false;
                             }
-                            ui.checkbox(&mut self.use_file_key, "使用二因子解锁");
+                            ui.checkbox(
+                                &mut self.use_file_key,
+                                if is_new {
+                                    "使用文件密钥（二次密钥）"
+                                } else {
+                                    "使用二因子解锁"
+                                },
+                            );
                         });
                         ui.end_row();
                     }
@@ -1618,7 +1645,9 @@ impl LynVaultApp {
             let path = self.unlock_path.clone();
             let pw = std::mem::take(&mut self.password);
             let kf = self.keyfile.clone();
-            self.busy = Some(op_create(self.shared.clone(), path, pw, kf));
+            let fk = self.file_key.clone();
+            let use_fk = self.use_file_key && fk.is_some();
+            self.busy = Some(op_create(self.shared.clone(), path, pw, kf, use_fk, fk));
             self.password.clear();
             self.password2.clear();
         } else {

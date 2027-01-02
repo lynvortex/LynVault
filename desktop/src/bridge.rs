@@ -34,8 +34,13 @@ pub enum WindowOp {
     Unmaximize,
     Close,
     Center,
-    SetSize { width: f64, height: f64 },
+    SetSize {
+        width: f64,
+        height: f64,
+    },
     StartDragging,
+    /// 无边框窗口边缘拖拽缩放（direction: n/s/e/w/nw/ne/sw/se）
+    StartResizeDrag(String),
     Show,
     Unminimize,
     SetFocus,
@@ -224,6 +229,7 @@ const PLUGIN_COMMANDS: &[&str] = &[
     "plugin:window|center",
     "plugin:window|set_size",
     "plugin:window|start_dragging",
+    "plugin:window|start_resize_drag",
     "plugin:window|show",
     "plugin:window|unminimize",
     "plugin:window|set_focus",
@@ -327,6 +333,16 @@ fn parse_window_op(cmd: &str, args: &Value) -> Result<WindowOp, String> {
         "plugin:window|close" => WindowOp::Close,
         "plugin:window|center" => WindowOp::Center,
         "plugin:window|start_dragging" => WindowOp::StartDragging,
+        "plugin:window|start_resize_drag" => {
+            let direction = args
+                .get("direction")
+                .and_then(Value::as_str)
+                .ok_or("参数无效: direction")?;
+            if !matches!(direction, "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se") {
+                return Err("无效的缩放方向".into());
+            }
+            WindowOp::StartResizeDrag(direction.to_string())
+        }
         "plugin:window|show" => WindowOp::Show,
         "plugin:window|unminimize" => WindowOp::Unminimize,
         "plugin:window|set_focus" => WindowOp::SetFocus,
@@ -395,10 +411,22 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 key_file_path: Option<String>,
                 #[serde(default)]
                 token: Option<String>,
+                #[serde(default)]
+                file_key_path: Option<String>,
+                #[serde(default)]
+                file_key_token: Option<String>,
             }
             let a: A = parse_args(cmd, args)?;
-            crate::commands::create_vault(state, a.path, a.password, a.key_file_path, a.token)
-                .await?;
+            crate::commands::create_vault(
+                state,
+                a.path,
+                a.password,
+                a.key_file_path,
+                a.token,
+                a.file_key_path,
+                a.file_key_token,
+            )
+            .await?;
             Ok(Value::Null)
         }
         "open_vault" => {
@@ -1027,5 +1055,21 @@ mod tests {
             }
         ));
         assert!(parse_window_op("plugin:window|set_size", &json!({"width": "x"})).is_err());
+    }
+
+    #[test]
+    fn window_resize_drag_whitelists_directions() {
+        assert!(is_allowed_command("plugin:window|start_resize_drag"));
+        let op = parse_window_op(
+            "plugin:window|start_resize_drag",
+            &json!({"direction": "se"}),
+        )
+        .unwrap();
+        assert!(matches!(op, WindowOp::StartResizeDrag(ref d) if d == "se"));
+        assert!(parse_window_op(
+            "plugin:window|start_resize_drag",
+            &json!({"direction": "all"})
+        )
+        .is_err());
     }
 }
