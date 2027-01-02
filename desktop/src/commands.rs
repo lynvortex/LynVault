@@ -1793,6 +1793,13 @@ pub fn sweep_drag_dirs() {
 #[cfg(not(windows))]
 pub fn sweep_drag_dirs() {}
 
+/// 3.3.3（H-04）：非 Windows 平台无原生拖出 —— 授权入口与拖出本体一致地
+/// 明确拒绝（bridge 的 RPC 分派表跨平台编译，缺此桩会使 Unix 构建失败）
+#[cfg(not(windows))]
+pub async fn begin_drag_export(_vpaths: Vec<String>) -> Result<String, String> {
+    Err("当前平台不支持原生拖出，请使用「提取」按钮".into())
+}
+
 /// 3.3.3（H-04）：拖出授权令牌表（绑定本次拖出范围，用后即焚）
 #[cfg(windows)]
 static DRAG_EXPORT_TOKENS: Mutex<Vec<(String, Vec<String>, Instant)>> = Mutex::new(Vec::new());

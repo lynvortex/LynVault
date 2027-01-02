@@ -69,6 +69,12 @@ jobs:
         with:
           toolchain: "1.96.0"
           components: clippy
+      # clippy 需要真正编译 desktop 的 Unix 依赖（wry/tao → gtk3 / webkit2gtk-4.1），
+      # 缺系统库会在 glib-sys 的 build script 阶段直接失败而非 lint
+      - name: Install Linux system deps (wry + tao / webkit2gtk-4.1)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
