@@ -1258,19 +1258,31 @@ fn prescan_xlsx(data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// H5/M2：xls BIFF 记录预扫描 —— Dimensions（0x0200）的下溢与行列极限 +
+/// H5/M2：xls BIFF 记录预扫描 —— Dimensions（0x0200）下溢与行列极限 +
 /// 真实单元格记录统计包围盒。
 ///
-/// Dimensions 布局按记录长度区分：≥16 字节 = BIFF3/4（4×u32），10 字节 =
-/// BIFF5/8（4×u16，rwMac/colMac 为 0-based 闭区间端点）。行 ≤ 65536、
-/// 列 ≤ 256（BIFF8 极限）。单元格记录：row/col 位于载荷头部 u16×2；
-/// MULRK(0x00BD)/MULBLANK(0x00BE) 的列区间为 colFirst（头部）与 colLast（尾部）。
+/// Dimensions 布局严格对齐 calamine 0.41 的 parse_dimensions（[MS-XLS] 2.4.37）：
+/// - len == 10 = BIFF5：rwMic/rwMac/colMic/colMac 全为 u16；
+/// - len == 14 | 16 = BIFF8：rwMic(u32), rwMac(u32), colMic(u16), colMac(u16)，
+///   末尾 2 字节为保留字段（部分写家会多写 2 字节凑成 16 字节）。
+///
+/// rwMac/colMac 为开区间端点；calamine 对 colMic > 0xFF 或 colMac < colMic
+/// 的情况会把 colMic 归零（tests/OOM_alloc2.xls），此处保持一致。
+///
+/// 兼容性修复：旧实现把 ≥16 字节当 4×u32、把 14 字节当 4×u16，导致任何标准
+/// BIFF8 Dimensions 都被误读成 end < start（下溢攻击），正常 .xls 全部打不开。
+/// 同时按 BOF/EOF 跟踪子流：跳过图表等嵌套子流（与 calamine 一致），
+/// 每个工作表独立计量包围盒，不再把多张表合并成一个包围盒误伤。
 fn prescan_biff_records(workbook: &[u8]) -> Result<(), String> {
     let rd16 = |p: &[u8], off: usize| -> u32 { u16::from_le_bytes([p[off], p[off + 1]]) as u32 };
     let rd32 = |p: &[u8], off: usize| -> u32 {
         u32::from_le_bytes([p[off], p[off + 1], p[off + 2], p[off + 3]])
     };
     let mut bbox = BboxTracker::new();
+    // 无 BOF/EOF 的裸记录序列（单测向量）仍按单个工作表处理
+    let mut saw_bof = false;
+    let mut depth = 0usize;
+    let mut in_worksheet = true;
 
     let mut off = 0usize;
     while off + 4 <= workbook.len() {
@@ -1283,69 +1295,100 @@ fn prescan_biff_records(workbook: &[u8]) -> Result<(), String> {
         }
         let p = &workbook[payload_start..payload_start + len];
         match opcode {
-            0x0200 if len >= 16 => {
-                // BIFF3/4：4×u32
-                let (sr, er, sc, ec) = (rd32(p, 0), rd32(p, 4), rd32(p, 8), rd32(p, 12));
-                if er < sr || ec < sc {
-                    return Err("Dimensions 记录 end < start（下溢攻击）".to_string());
+            0x0809 => {
+                // BOF：dt == 0x0010 为工作表；其余（工作簿全局 / 图表 / 宏）跳过
+                saw_bof = true;
+                if depth == 0 {
+                    in_worksheet = p.len() >= 4 && rd16(p, 2) == 0x0010;
+                    bbox = BboxTracker::new();
                 }
-                if (er.saturating_sub(sr) as u64) + 1 > 65536
-                    || (ec.saturating_sub(sc) as u64) + 1 > 256
-                {
-                    return Err(format!(
-                        "Dimensions 包围盒超出 BIFF 极限（{} 行 × {} 列）",
-                        (er - sr) as u64 + 1,
-                        (ec - sc) as u64 + 1
-                    ));
-                }
-                // 0-based 闭区间端点 → 1-based 并入包围盒（不经 track 计数）
-                bbox.merge(er.saturating_add(1), ec.saturating_add(1));
-                bbox.merge(sr.saturating_add(1), sc.saturating_add(1));
+                depth += 1;
             }
-            0x0200 if len >= 8 => {
-                // BIFF5/8：4×u16（闭区间端点，0-based）
-                let (sr, er, sc, ec) = (rd16(p, 0), rd16(p, 2), rd16(p, 4), rd16(p, 6));
-                if er < sr || ec < sc {
-                    return Err("Dimensions 记录 end < start（下溢攻击）".to_string());
-                }
-                if (er - sr) + 1 > 65536 || (ec - sc) + 1 > 256 {
-                    return Err(format!(
-                        "Dimensions 包围盒超出 BIFF 极限（{} 行 × {} 列）",
-                        (er - sr) as u64 + 1,
-                        (ec - sc) as u64 + 1
-                    ));
-                }
-                bbox.merge(er + 1, ec + 1);
-                bbox.merge(sr + 1, sc + 1);
-            }
-            // 单元格记录：FORMULA / LABELSST / NUMBER / LABEL / BOOLERR / RK / RSTRING / BLANK。
-            // 3.0.1（#54 修复）：删除 `r >= 65536` 死检查（rd16 返回 u16，恒假，
-            // 只会误导审计者以为这里有防护）；列检查保留（c 也来自 u16，但
-            // >= 256 的拒绝是真实语义）。
-            0x0006 | 0x00FD | 0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x027E | 0x00D6 if len >= 4 => {
-                let (r, c) = (rd16(p, 0), rd16(p, 2));
-                if c >= 256 {
-                    return Err(format!("单元格坐标超出 BIFF 极限（row={}, col={}）", r, c));
-                }
-                bbox.track(r + 1, c + 1)?;
-            }
-            // MULRK / MULBLANK：row(2) colFirst(2) ... colLast(2)
-            0x00BD | 0x00BE if len >= 6 => {
-                let r = rd16(p, 0);
-                let cf = rd16(p, 2);
-                let cl = rd16(p, len - 2);
-                if cl < cf {
-                    return Err("MULRK/MULBLANK 列区间 end < start".to_string());
-                }
-                // 3.0.1（#54 修复）：`r >= 65536` 死检查删除（rd16 恒假）
-                if cl >= 256 {
-                    return Err(format!("单元格坐标超出 BIFF 极限（row={}, col={}）", r, cl));
-                }
-                for c in cf..=cl {
-                    bbox.track(r + 1, c + 1)?;
+            0x000A => {
+                // EOF：退出一层子流；工作表结束时结算其包围盒并重置
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        if in_worksheet {
+                            bbox.check_area()?;
+                        }
+                        bbox = BboxTracker::new();
+                        in_worksheet = false;
+                    }
                 }
             }
-            _ => {}
+            _ => {
+                // 只在活动工作表顶层检查记录；嵌套子流（图表等）与 calamine 一样忽略
+                let active = if saw_bof {
+                    depth == 1 && in_worksheet
+                } else {
+                    true
+                };
+                if active {
+                    match opcode {
+                        0x0200 => {
+                            let (rw_mic, rw_mac, col_mic, col_mac) = match len {
+                                10 => (rd16(p, 0), rd16(p, 2), rd16(p, 4), rd16(p, 6)),
+                                14 | 16 => (rd32(p, 0), rd32(p, 4), rd16(p, 8), rd16(p, 10)),
+                                // 其余长度 calamine 会直接报 Len 错误，安全拒绝
+                                _ => {
+                                    off = payload_start + len;
+                                    continue;
+                                }
+                            };
+                            // BIFF8 行 ≤ 65536（0..65535），列 ≤ 256（0..255）
+                            if rw_mic > 65535 || rw_mac > 65536 || col_mac > 256 {
+                                return Err(format!(
+                                    "Dimensions 包围盒超出 BIFF 极限（起始行 {}, 结束行 {}, 起始列 {}, 结束列 {}）",
+                                    rw_mic, rw_mac, col_mic, col_mac
+                                ));
+                            }
+                            if rw_mac < rw_mic {
+                                return Err("Dimensions 记录 end < start（下溢攻击）".to_string());
+                            }
+                            // 声明不并入单元格包围盒：calamine 0.41 已将 reserve 封顶
+                            // 8192，实际分配由真实单元格决定；并入声明会误伤"声明
+                            // 宽泛但实际数据很少"的真实文件。
+                        }
+                        // 单元格记录：FORMULA / LABELSST / NUMBER / LABEL / BOOLERR / RK / RSTRING / BLANK。
+                        // 3.0.1（#54 修复）：删除 `r >= 65536` 死检查（rd16 返回 u16，恒假，
+                        // 只会误导审计者以为这里有防护）；列检查保留（c 也来自 u16，但
+                        // >= 256 的拒绝是真实语义）。
+                        0x0006 | 0x00FD | 0x0201 | 0x0203 | 0x0204 | 0x0205 | 0x027E | 0x00D6
+                            if len >= 4 =>
+                        {
+                            let (r, c) = (rd16(p, 0), rd16(p, 2));
+                            if c >= 256 {
+                                return Err(format!(
+                                    "单元格坐标超出 BIFF 极限（row={}, col={}）",
+                                    r, c
+                                ));
+                            }
+                            bbox.track(r + 1, c + 1)?;
+                        }
+                        // MULRK / MULBLANK：row(2) colFirst(2) ... colLast(2)
+                        0x00BD | 0x00BE if len >= 6 => {
+                            let r = rd16(p, 0);
+                            let cf = rd16(p, 2);
+                            let cl = rd16(p, len - 2);
+                            if cl < cf {
+                                return Err("MULRK/MULBLANK 列区间 end < start".to_string());
+                            }
+                            // 3.0.1（#54 修复）：`r >= 65536` 死检查删除（rd16 恒假）
+                            if cl >= 256 {
+                                return Err(format!(
+                                    "单元格坐标超出 BIFF 极限（row={}, col={}）",
+                                    r, cl
+                                ));
+                            }
+                            for c in cf..=cl {
+                                bbox.track(r + 1, c + 1)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         off = payload_start + len;
     }
@@ -1819,6 +1862,61 @@ mod tests {
         cell.extend_from_slice(&0u16.to_le_bytes());
         cell.extend_from_slice(&0u32.to_le_bytes());
         data.extend_from_slice(&rec(0x027E, &cell));
+        assert!(prescan_biff_records(&data).is_ok());
+    }
+
+    #[test]
+    fn prescan_biff_allows_standard_biff8_dimensions() {
+        // 回归：标准 BIFF8 Dimensions（u32 rwMic/rwMac + u16 colMic/colMac）
+        // 曾被误按 4×u16 / 4×u32 解析而报 "end < start（下溢攻击）"，
+        // 导致所有正常 .xls 文件都打不开。
+        let rec = |op: u16, payload: &[u8]| {
+            let mut d = Vec::new();
+            d.extend_from_slice(&op.to_le_bytes());
+            d.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            d.extend_from_slice(payload);
+            d
+        };
+        let cell = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0u16.to_le_bytes()); // row
+            p.extend_from_slice(&0u16.to_le_bytes()); // col
+            p.extend_from_slice(&0u32.to_le_bytes()); // rk
+            p
+        };
+        // 14 字节（标准 BIFF8）与 16 字节（末尾多 2 字节保留）均须通过
+        for extra in [0usize, 2] {
+            let mut dims = Vec::new();
+            dims.extend_from_slice(&0u32.to_le_bytes()); // rwMic
+            dims.extend_from_slice(&100u32.to_le_bytes()); // rwMac（开区间）
+            dims.extend_from_slice(&0u16.to_le_bytes()); // colMic
+            dims.extend_from_slice(&10u16.to_le_bytes()); // colMac（开区间）
+            dims.extend_from_slice(&0u16.to_le_bytes()); // reserved
+            dims.extend(vec![0u8; extra]);
+            let mut data = Vec::new();
+            data.extend_from_slice(&rec(0x0809, &[0x00, 0x06, 0x10, 0x00])); // BOF: worksheet
+            data.extend_from_slice(&rec(0x0200, &dims));
+            data.extend_from_slice(&rec(0x027E, &cell));
+            data.extend_from_slice(&rec(0x000A, &[])); // EOF
+            assert!(prescan_biff_records(&data).is_ok(), "extra={}", extra);
+        }
+        // 多工作表 + 嵌套图表子流：各表独立计量，子流中的伪单元格记录不误伤
+        let mut data = Vec::new();
+        for _ in 0..2 {
+            data.extend_from_slice(&rec(0x0809, &[0x00, 0x06, 0x10, 0x00]));
+            data.extend_from_slice(&rec(0x027E, &cell));
+            // 嵌套图表子流（BOF dt=0x0020 内放越界伪单元格）
+            data.extend_from_slice(&rec(0x0809, &[0x00, 0x06, 0x20, 0x00]));
+            data.extend_from_slice(&rec(0x0203, &{
+                let mut p = Vec::new();
+                p.extend_from_slice(&65535u16.to_le_bytes());
+                p.extend_from_slice(&255u16.to_le_bytes());
+                p.extend_from_slice(&[0u8; 14]);
+                p
+            }));
+            data.extend_from_slice(&rec(0x000A, &[]));
+            data.extend_from_slice(&rec(0x000A, &[]));
+        }
         assert!(prescan_biff_records(&data).is_ok());
     }
 

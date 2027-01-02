@@ -49,35 +49,56 @@ pub(crate) fn read_windows_file_icon(ext: &str) -> Result<String, String> {
     use windows::Win32::Graphics::Gdi::{
         GetDIBits, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
     };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{
         SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 
+    // 3.3.2 修复：SHGetFileInfoW 属于 Shell API，要求调用线程已初始化 COM 单元。
+    // 自 3.2.0 改用自封 IPC 分发器后，命令运行在裸 std::thread（lynvault-rpc），
+    // 未 CoInitializeEx 时 Shell 图标解析会直接失败（返回 0 / NULL hIcon），
+    // 表现为「get_file_icon 失败 (txt/jpg): SHGetFileInfoW 未返回图标」。
+    // S_OK / S_FALSE 均属成功（需配对 CoUninitialize）；RPC_E_CHANGED_MODE
+    // 表示线程已有其它模式单元，不重复初始化、也不卸载。
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    let _com_guard = ComGuard(com_hr.is_ok());
+
     // 构造伪文件名 "dummy.ext" 让 Shell 按扩展名查图标
     let filename: Vec<u16> = format!("dummy.{}\0", ext).encode_utf16().collect();
 
-    let mut shfi = SHFILEINFOW::default();
-    let flags = SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
-    let hinst = unsafe {
-        SHGetFileInfoW(
-            windows::core::PCWSTR(filename.as_ptr()),
-            // FILE_ATTRIBUTE_NORMAL 位于 Win32::Storage::FileSystem（windows 0.57）
-            windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
-            Some(&mut shfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            flags,
-        )
-    };
-    // windows 0.57 中 SHGetFileInfoW 返回 usize（成功时非 0，失败为 0）；
-    // SHFILEINFOW.hIcon 是 HICON（非 Option）。
+    // SHFILEINFOW.hIcon 是 HICON（非 Option）；决定能否继续的是图标句柄本身，
+    // 而非 SHGetFileInfoW 的返回值（返回值语义随 SHGFI_* 组合变化）。
     // 3.0.0（i686 修复）：SHFILEINFOW 在 32 位目标上是 packed 结构 —— 对字段
     // 创建引用（is_invalid() 需要 &self）是未对齐引用（E0793 硬错误）；
     // 按值拷贝到局部变量（编译器生成 unaligned read）后再判断。
-    let hicon: HICON = shfi.hIcon;
-    if hinst == 0 || hicon.is_invalid() {
-        return Err("SHGetFileInfoW 未返回图标".into());
-    }
+    let query_icon = |flags: windows::Win32::UI::Shell::SHGFI_FLAGS| -> Option<HICON> {
+        let mut shfi = SHFILEINFOW::default();
+        let _ = unsafe {
+            SHGetFileInfoW(
+                windows::core::PCWSTR(filename.as_ptr()),
+                // FILE_ATTRIBUTE_NORMAL 位于 Win32::Storage::FileSystem（windows 0.57）
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL,
+                Some(&mut shfi),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                flags,
+            )
+        };
+        let hicon: HICON = shfi.hIcon;
+        (!hicon.is_invalid()).then_some(hicon)
+    };
+    // 小图标失败时回退到默认尺寸图标（部分 Shell 配置不提供 16px 变体）
+    let hicon = query_icon(SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES)
+        .or_else(|| query_icon(SHGFI_ICON | SHGFI_USEFILEATTRIBUTES))
+        .ok_or("SHGetFileInfoW 未返回图标")?;
 
     // 取图标位图信息
     let mut icon_info = ICONINFO::default();

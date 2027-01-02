@@ -85,9 +85,12 @@ pub enum PreviewData {
         name: String,
         vpath: String,
         content: String,
-        /// false = 非 UTF-8 / 超过编辑上限，仅可读
+        /// false = 无法可靠识别编码 / 超过编辑上限，仅可读
         editable: bool,
         note: Option<String>,
+        /// 探测到的原编码（如 UTF-8 / GB18030 / UTF-16LE）
+        encoding: String,
+        bom: bool,
     },
     Office {
         name: String,
@@ -944,39 +947,17 @@ pub fn op_preview(shared: SharedVault, vpath: String, office_password: Option<St
                     ),
                 }
             } else {
-                // 其余一律按文本处理（与主界面一致的宽容语义）
-                // 3.3.0（V-16）：不再 clone 整份明文；合法 UTF-8 时直接借用校验后
-                // to_owned，非法时 from_utf8_lossy，最后统一清零原始明文缓冲。
-                let (content, editable, note) = match std::str::from_utf8(&data) {
-                    Ok(s) => {
-                        let over = s.len() > EDIT_MAX;
-                        let size_note = human_size(s.len() as u64);
-                        if over {
-                            (
-                                s.to_owned(),
-                                false,
-                                Some(format!(
-                                    "文件超过编辑上限（4 MB），只读预览。当前 {}",
-                                    size_note
-                                )),
-                            )
-                        } else {
-                            (s.to_owned(), true, None)
-                        }
-                    }
-                    Err(_) => (
-                        String::from_utf8_lossy(&data).into_owned(),
-                        false,
-                        Some("非 UTF-8 编码文本（如 GBK），只读展示可能乱码；如需编辑请先在应用外转换编码".to_string()),
-                    ),
-                };
+                // 3.3.2：与主界面共用编码探测与双向编解码（BOM / UTF-16 / GB18030 等）
+                let d = crate::text_codec::decode_text(&data, EDIT_MAX);
                 vault_core::wipe::secure_wipe_vec(data);
                 PreviewData::Text {
                     name: filename,
                     vpath,
-                    content,
-                    editable,
-                    note,
+                    content: d.text,
+                    editable: d.editable,
+                    note: d.note,
+                    encoding: d.encoding,
+                    bom: d.bom,
                 }
             };
             Ok(preview)
@@ -985,15 +966,25 @@ pub fn op_preview(shared: SharedVault, vpath: String, office_password: Option<St
     })
 }
 
-/// 文本编辑保存（加密追加 → 索引先落盘 → DoD 7-pass 覆写旧密文）
-pub fn op_save_text(shared: SharedVault, vpath: String, content: String) -> BusyOp {
+/// 文本编辑保存（按指定编码编码 → 加密追加 → 索引先落盘 → DoD 7-pass 覆写旧密文）
+pub fn op_save_text(
+    shared: SharedVault,
+    vpath: String,
+    content: String,
+    encoding: String,
+    bom: bool,
+) -> BusyOp {
     spawn_busy(OpKind::SaveText, "正在保存", move |tx| {
         let result = (|| -> Result<(), String> {
+            let content = zeroize::Zeroizing::new(content);
             if content.len() > EDIT_MAX {
                 return Err("内容过大：文本编辑上限 4 MB".into());
             }
-            // 3.3.0（V-15）：Zeroizing 持有 —— “保险柜未打开”等提前返回也清零
-            let data = zeroize::Zeroizing::new(content.into_bytes());
+            let data =
+                zeroize::Zeroizing::new(crate::text_codec::encode_text(&content, &encoding, bom)?);
+            if data.len() > EDIT_MAX {
+                return Err("按所选编码保存后超过 4 MB 上限，请改选 UTF-8 或精简内容".into());
+            }
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             let vault = guard.as_mut().ok_or("保险柜未打开")?;
             vault
@@ -1978,6 +1969,25 @@ fn install_platform_guards(shared: SharedVault, force_lock_tx: Sender<()>) {
 
 // ───────────────── 入口 ─────────────────
 
+/// 备用 GUI 窗口 / 任务栏图标（与主界面 `main.rs::app_icon` 同源，
+/// 避免 eframe/winit 显示默认 "e" 图标）。缩至 64×64 以适配 Windows HICON。
+fn egui_app_icon() -> egui::IconData {
+    let img = image::load_from_memory(include_bytes!("../../icons/icon.png"))
+        .map(|i| i.resize_exact(64, 64, image::imageops::FilterType::Lanczos3))
+        .ok();
+    match img {
+        Some(img) => {
+            let rgba = img.to_rgba8();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width: 64,
+                height: 64,
+            }
+        }
+        None => Default::default(),
+    }
+}
+
 /// 启动备用 GUI（阻塞至窗口关闭）。
 /// `launch_vault`：命令行传入的 .lyt 路径（双击关联 / --gui <路径>），直达解锁页。
 pub fn run(
@@ -1993,6 +2003,7 @@ pub fn run(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LynVault")
+            .with_icon(egui_app_icon())
             .with_inner_size([init_w, init_h])
             .with_min_inner_size([720.0, 460.0])
             // 3.1.1：与原版一致的无边框窗口 —— 标题栏与窗口按钮由 egui 自绘

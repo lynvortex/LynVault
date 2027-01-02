@@ -1456,8 +1456,8 @@ const MAX_PREVIEW_SIZE: u64 = 64 * 1024 * 1024;
 /// EDIT_MAX=4 MiB 保持一致；预览仍允许到 64 MiB（只读）。
 const MAX_EDIT_SIZE: u64 = 4 * 1024 * 1024;
 
-/// 2.4.1（P0-4）：返回 base64 字符串而不是 Vec<u8>。
-/// Tauri 1.x 把 Vec<u8> 序列化成 JSON 数字数组（每字节一个数字 + 逗号），
+/// 2.4.1（P0-4）：返回 base64 字符串而不是 `Vec<u8>`。
+/// Tauri 1.x 把 `Vec<u8>` 序列化成 JSON 数字数组（每字节一个数字 + 逗号），
 /// 预览一张 5MB 图片实际要在 IPC 上传输几十 MB 的 JSON 文本；
 /// base64 只有 1.33× 膨胀，且前端图片可直接拼 data URL。
 /// 同时在读取前校验文件大小，超过 64 MiB 拒绝预览。
@@ -1571,6 +1571,87 @@ pub async fn update_file_content(
         if data.len() as u64 > MAX_EDIT_SIZE {
             vault_core::wipe::secure_wipe_vec(data);
             return Err("内容过大：文本编辑上限 4 MB".into());
+        }
+        let mut guard = lock_vault(state)?;
+        let vault = guard.as_mut().ok_or("保险柜未打开")?;
+        let result = vault
+            .update_file_content(&vpath, &data)
+            .map_err(|e| e.to_string());
+        vault_core::wipe::secure_wipe_vec(data);
+        result
+    })
+    .await
+}
+
+/// 3.3.2：按编码探测结果返回可编辑文本（修复 GBK/UTF-16 等非 UTF-8 乱码且只读）
+pub async fn load_text_content(
+    state: Arc<AppState>,
+    vpath: String,
+) -> Result<serde_json::Value, String> {
+    run_blocking(&state, "load_text_content", move |state| {
+        let mut guard = lock_vault(state)?;
+        let vault = guard.as_mut().ok_or("保险柜未打开")?;
+        let size = {
+            let index = vault.index_ref().map_err(|e| e.to_string())?;
+            index
+                .files
+                .get(&vpath)
+                .map(|m| m.size)
+                .ok_or("文件不存在")?
+        };
+        if size > MAX_PREVIEW_SIZE {
+            return Err(format!(
+                "文件过大（{}），预览上限 64 MB，请使用「提取」导出后查看",
+                size
+            ));
+        }
+        let data = vault.load_file_data(&vpath).map_err(|e| e.to_string())?;
+        let decoded = crate::text_codec::decode_text(&data, MAX_EDIT_SIZE as usize);
+        vault_core::wipe::secure_wipe_vec(data);
+        Ok(serde_json::json!({
+            "text": decoded.text,
+            "encoding": decoded.encoding,
+            "bom": decoded.bom,
+            "editable": decoded.editable,
+            "note": decoded.note,
+        }))
+    })
+    .await
+}
+
+/// 3.3.2：把编辑后的 UTF-8 文本按指定编码编码并加密写回保险柜。
+/// content_b64 为前端 UTF-8 字节的 base64；encoding/bom 决定落盘字节格式。
+pub async fn update_text_content(
+    state: Arc<AppState>,
+    vpath: String,
+    content_b64: String,
+    encoding: String,
+    bom: bool,
+) -> Result<(), String> {
+    run_blocking(&state, "update_text_content", move |state| {
+        use base64::Engine;
+        if !crate::text_codec::SAVE_ENCODINGS.contains(&encoding.as_str()) {
+            return Err(format!("不支持的保存编码：{}", encoding));
+        }
+        if content_b64.len() / 4 * 3 > MAX_EDIT_SIZE as usize {
+            return Err("内容过大：文本编辑上限 4 MB".into());
+        }
+        let mut utf8 = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(content_b64.as_bytes())
+                .map_err(|e| format!("内容编码无效: {}", e))?,
+        );
+        if utf8.len() as u64 > MAX_EDIT_SIZE {
+            return Err("内容过大：文本编辑上限 4 MB".into());
+        }
+        let text = zeroize::Zeroizing::new(
+            String::from_utf8(std::mem::take(&mut *utf8))
+                .map_err(|_| "编辑内容不是合法 UTF-8".to_string())?,
+        );
+        let data = crate::text_codec::encode_text(&text, &encoding, bom)?;
+        if data.len() as u64 > MAX_EDIT_SIZE {
+            vault_core::wipe::secure_wipe_vec(data);
+            return Err("按所选编码保存后超过 4 MB 上限，请改选 UTF-8 或精简内容".into());
         }
         let mut guard = lock_vault(state)?;
         let vault = guard.as_mut().ok_or("保险柜未打开")?;

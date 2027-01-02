@@ -1,4 +1,4 @@
-// LynVault 3.3.1 — wry + tao 兼容层（在 app.js 之前加载）
+// LynVault 3.3.2 — wry + tao 兼容层（在 app.js 之前加载）
 //
 // 仅提供 app.js 实际使用的 window.__TAURI__ 子集：
 //   __TAURI__.core.invoke

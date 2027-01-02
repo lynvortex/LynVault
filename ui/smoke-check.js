@@ -74,6 +74,14 @@ function makeEl(id) {
     el.focus = () => { el.focused = true; };
     el.select = () => {};
     el.click = () => { if (el.onclick) el.onclick({ preventDefault() {} }); };
+    Object.defineProperty(el, 'outerHTML', {
+        get() {
+            const tag = el.tag || 'div';
+            const attrs = [el.id ? ' id="' + el.id + '"' : '', el.className ? ' class="' + el.className + '"' : ''].join('');
+            const inner = (el.children || []).map(c => c.nodeType === 3 ? c.textContent : (c.outerHTML || '')).join('');
+            return '<' + tag + attrs + '>' + inner + '</' + tag + '>';
+        },
+    });
     el.disabled = false;
     el.checked = false;
     el.href = '';
@@ -113,6 +121,36 @@ function makeEl(id) {
                 sp.className = m[1];
                 el.children.push(sp);
                 sp.parent = el;
+            }
+            // 3.3.2：解析文本编辑器的 <select> 与 <textarea>，覆盖编码保存链路
+            const selRe = /<select[^>]*id="([\w-]+)"[^>]*>([\s\S]*?)<\/select>/g;
+            while ((m = selRe.exec(v)) !== null) {
+                const s = makeEl(m[1]);
+                s.tagName = 'SELECT';
+                s.tag = 'select';
+                const oRe = /<option[^>]*value="([^"]+)"[^>]*>/g;
+                let om;
+                while ((om = oRe.exec(m[2])) !== null) {
+                    const o = makeEl('option');
+                    o.tagName = 'OPTION';
+                    o.tag = 'option';
+                    o.value = om[1];
+                    s.children.push(o);
+                }
+                s.value = s.children[0] ? s.children[0].value : '';
+                el.children.push(s);
+                s.parent = el;
+                elements[m[1]] = s;
+            }
+            const taRe = /<textarea[^>]*id="([\w-]+)"[^>]*>([\s\S]*?)<\/textarea>/g;
+            while ((m = taRe.exec(v)) !== null) {
+                const t = makeEl(m[1]);
+                t.tagName = 'TEXTAREA';
+                t.tag = 'textarea';
+                t.value = m[2];
+                el.children.push(t);
+                t.parent = el;
+                elements[m[1]] = t;
             }
         },
     });
@@ -176,6 +214,14 @@ const tauriInvoke = async (cmd, args) => {
     if (cmd === 'get_launch_vault_arg') return null;
     if (cmd === 'check_vault_file') return false;
     if (cmd === 'get_file_icon') return '';
+    // 3.3.2：编码探测与保存链路回归桩
+    if (cmd === 'load_text_content') {
+        if (args.vpath === '/bin.txt') {
+            return { text: '�', encoding: 'UTF-8', bom: false, editable: false, note: '无法可靠识别文本编码' };
+        }
+        return { text: '中文测试：保险柜', encoding: 'GB18030', bom: false, editable: true, note: '已识别编码：GB18030' };
+    }
+    if (cmd === 'update_text_content') { calls.lastSave = args; return null; }
     // 3.0.1（#32 修复）：后端 list_folder 返回结构化**数组** —— 旧 mock 是
     // 对象，(data||[]).map 抛错走 catch 分支，buildFileRow 0 覆盖且冒烟 PASS。
     // 返回两行真实形状数据驱动完整渲染链（buildFileRow → mountRows）。
@@ -206,12 +252,16 @@ const sandbox = {
     navigator: { userAgent: 'Windows' },
     window: null,
     document: {
-        addEventListener(ev, fn) { if (ev === 'DOMContentLoaded') (sandbox.__domReadyFns = sandbox.__domReadyFns || []).push(fn); },
+        addEventListener(ev, fn) {
+            if (ev === 'DOMContentLoaded') (sandbox.__domReadyFns = sandbox.__domReadyFns || []).push(fn);
+            else (sandbox.__docHandlers = sandbox.__docHandlers || []).push({ ev, fn });
+        },
         removeEventListener() {},
         getElementById: (id) => $(id),
         createElement: (t) => { const e = makeEl(t); e.tag = t; e.tagName = t.toUpperCase(); if (t === 'button') sandbox.__btnCreated = (sandbox.__btnCreated || 0) + 1; return e; },
         // 3.0.1（#32 修复）：mountRows 用 DocumentFragment 挂载列表行
         createDocumentFragment: () => { const e = makeEl('fragment'); e.tagName = '#DOCUMENT-FRAGMENT'; e.tag = 'fragment'; return e; },
+        createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
         querySelector: (s) => (s === '#dialog-body' ? makeEl('dialog-body') : null),
         querySelectorAll: () => [],
         body: makeEl('body'),
@@ -358,6 +408,43 @@ try {
                 && frag.children[0].className === 'file-item']);
         }
 
+        // 3.3.2 回归：非 UTF-8(GB18030) 文本可编辑，按用户选择的编码写回；
+        // 无法识别编码的二进制文件仍只读并给出明确原因。
+        const encResult = vm.runInContext(`(async () => {
+            const out = [];
+            try {
+                await viewFileInner('/gbk.txt', 'gbk.txt');
+                const body = $('dialog-body').innerHTML;
+                out.push(['gbk preview editable with encoding bar',
+                    body.includes('txt-editor') && body.includes('txt-enc-bar')]);
+                const btns = [...$('dialog-buttons').querySelectorAll('button')];
+                out.push(['gbk edit/save buttons present',
+                    btns.some(b => b.textContent === '编辑') && btns.some(b => b.textContent === '保存')]);
+                const ta = [...$('dialog-body').querySelectorAll('textarea')][0];
+                const sel = [...$('dialog-body').querySelectorAll('select')][0];
+                if (ta && sel) {
+                    sel.value = 'UTF-8';
+                    ta.value = '中文测试：保险柜';
+                    const saveBtn = btns.find(b => b.textContent === '保存');
+                    saveBtn.disabled = false;
+                    await saveBtn.onclick();
+                }
+                await viewFileInner('/bin.txt', 'bin.txt');
+                out.push(['undecodable file shows read-only notice',
+                    $('dialog-title').textContent.includes('只读')
+                    && $('dialog-body').innerHTML.includes('txt-enc-note')]);
+            } catch (e) {
+                out.push(['encoding chain exception: ' + e.message, false]);
+            }
+            return out;
+        })()`, sandbox);
+        for (const [name, pass] of await encResult) {
+            ok.push([name, pass]);
+        }
+        ok.push(['save uses update_text_content with chosen encoding',
+            calls.lastSave && calls.lastSave.encoding === 'UTF-8'
+            && Buffer.from(calls.lastSave.contentB64, 'base64').toString('utf8') === '中文测试：保险柜']);
+
         // 3.3.1 回归：#toolbar 的 backdrop-filter 建立层叠上下文，若未抬升
         // #toolbar 自身 z-index，「高级功能」下拉菜单会被 #nav / #file-list 遮挡；
         // 同时遮罩与对话框必须仍高于工具栏，避免弹窗时工具栏可点。
@@ -373,6 +460,14 @@ try {
             ok.push(['advanced menu stacking above nav/file-list', zToolbar !== null && zToolbar > 0]);
             ok.push(['modal overlay still above toolbar', zOverlay !== null && zToolbar !== null && zOverlay > zToolbar]);
             ok.push(['dialog still above overlay', zDialog !== null && zOverlay !== null && zDialog > zOverlay]);
+        }
+
+        // 3.3.2 回归：未开柜界面同样禁用 WebView 默认 HTML 右键菜单
+        {
+            const ctx = (sandbox.__docHandlers || []).filter(h => h.ev === 'contextmenu');
+            let prevented = false;
+            for (const h of ctx) h.fn({ preventDefault() { prevented = true; } });
+            ok.push(['global contextmenu blocked before vault opens', prevented]);
         }
 
         console.log('DEBUG: parsed inputs =', sandbox.__parsed || 0);

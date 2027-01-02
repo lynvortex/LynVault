@@ -4,11 +4,12 @@ version = 4
 
 [[package]]
 name = "LynVault"
-version = "3.3.1"
+version = "3.3.2"
 dependencies = [
  "base64 0.22.1",
  "eframe",
  "egui",
+ "encoding_rs",
  "global-hotkey",
  "hmac 0.12.1",
  "http",
@@ -4875,7 +4876,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "3.3.1"
+version = "3.3.2"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",

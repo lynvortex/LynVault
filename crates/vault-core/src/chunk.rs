@@ -9,7 +9,7 @@
 //! 三份实现必须逐字节等价，而它们之间**没有任何测试或类型约束**保证这一点 ——
 //! 任何一处漂移都会变成「validate 放过、读取侧爆雷」或「正常柜被拒绝打开」。
 //! 本模块把解析与恒等式收敛到一处：写入侧只负责产生 `(chunk_size, chunk_count)`，
-//! 读取侧与校验侧一律调用 [`resolve_chunk_plan`]。
+//! 读取侧与校验侧一律调用 [`crate::chunk::resolve_chunk_plan`]。
 //!
 //! 同时本模块只依赖 [`crate::error`]（无任何 `vault` / `index` 依赖）——
 //! `index` 不再需要回引 `vault::consts` / `vault::fs_util` 取分块知识，

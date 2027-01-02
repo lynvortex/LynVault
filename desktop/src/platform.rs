@@ -141,7 +141,7 @@ pub fn apply_anti_screenshot(enable: bool) -> bool {
 
 /// 枚举本机可移动磁盘根目录（U 盘），供启动检测扫描 `.lyt` 使用。
 /// Windows：GetLogicalDrives 位图 + GetDriveTypeW == DRIVE_REMOVABLE；
-/// 非 Windows：检查常见的外置挂载点（/media/<user>、/run/media/<user>、/mnt、/Volumes）。
+/// 非 Windows：检查常见的外置挂载点（`/media/<user>`、`/run/media/<user>`、`/mnt`、`/Volumes`）。
 pub fn removable_drive_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {

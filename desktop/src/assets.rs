@@ -72,7 +72,7 @@ fn not_found() -> Response<Vec<u8>> {
 }
 
 /// `lynvault` 自定义协议处理器。`Request` 由 wry 传入（Windows 上 URI 可能
-/// 被映射为 http://lynvault.localhost/...，Linux 为 lynvault://localhost/...）。
+/// 被映射为 `http://lynvault.localhost/...`，Linux 为 `lynvault://localhost/...`）。
 pub fn ui_response(request: &http::Request<Vec<u8>>) -> Response<Vec<u8>> {
     if request.method() != http::Method::GET && request.method() != http::Method::HEAD {
         return not_found();

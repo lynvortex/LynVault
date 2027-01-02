@@ -1,6 +1,6 @@
 [package]
 name = "LynVault"
-version = "3.3.1"
+version = "3.3.2"
 edition = "2021"
 # cargo-deny licenses 门禁要求 manifest 显式声明（与仓库根 LICENSE 一致）
 license = "Apache-2.0"
@@ -20,6 +20,8 @@ serde_json = "1"
 vault-core = { path = "../crates/vault-core" }
 zeroize = "1"
 base64 = "0.22"
+# 3.3.2：非 UTF-8 文本（GBK/GB18030/UTF-16 等）探测与安全转码（已在 Cargo.lock 依赖树中）
+encoding_rs = "0.8"
 # 预览用图片解码（png/jpeg/gif/bmp/webp/tiff）与窗口图标
 image = { version = "0.25", default-features = false, features = [
     "png",
@@ -71,6 +73,7 @@ windows = { version = "0.57", features = [
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_WindowsProgramming",
     "Win32_System_LibraryLoader",
     "Win32_UI_Input_KeyboardAndMouse",

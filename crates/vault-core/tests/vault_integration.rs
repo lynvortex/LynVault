@@ -428,6 +428,93 @@ fn extract_all_files_counts() {
     assert!(out.join("x/y/e0.txt").exists(), "应保留虚拟路径层级 x/y/");
 }
 
+#[test]
+fn extract_files_batch_strips_common_parent() {
+    let dir = tempdir("batchrel");
+    let (mut v, _) = new_vault(&dir);
+
+    let srcs: Vec<String> = ["a.txt", "b.txt", "c.txt"]
+        .iter()
+        .map(|n| {
+            write_src(&dir, n, n.as_bytes())
+                .to_string_lossy()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        v.import_files_batch(&srcs, "/docs/work", None, None)
+            .unwrap()
+            .0,
+        3
+    );
+
+    // 单文件：直接落在目标根，不重建 docs/work/
+    let out1 = dir.join("out1");
+    assert_eq!(
+        v.extract_files_batch(&["/docs/work/a.txt".into()], &out1, None, None)
+            .unwrap()
+            .0,
+        1
+    );
+    assert_eq!(fs::read(out1.join("a.txt")).unwrap(), b"a.txt");
+    assert!(!out1.join("docs").exists(), "单文件提取不应重建上级目录");
+
+    // 同目录多选：平铺到目标根
+    let out2 = dir.join("out2");
+    assert_eq!(
+        v.extract_files_batch(
+            &["/docs/work/a.txt".into(), "/docs/work/b.txt".into()],
+            &out2,
+            None,
+            None
+        )
+        .unwrap()
+        .0,
+        2
+    );
+    assert!(out2.join("a.txt").exists() && out2.join("b.txt").exists());
+    assert!(!out2.join("docs").exists());
+
+    // 选中文件夹：保留文件夹自身及内部层级，不重建父级 docs/
+    let out3 = dir.join("out3");
+    assert_eq!(
+        v.extract_files_batch(&["/docs/work".into()], &out3, None, None)
+            .unwrap()
+            .0,
+        3
+    );
+    assert!(out3.join("work/a.txt").exists());
+    assert!(!out3.join("docs").exists());
+
+    // 跨目录多选：保留相对层级避免同名冲突
+    let d = write_src(&dir, "d.txt", b"d.txt");
+    assert_eq!(
+        v.import_files_batch(
+            &[d.to_string_lossy().to_string()],
+            "/docs/other",
+            None,
+            None
+        )
+        .unwrap()
+        .0,
+        1
+    );
+    let out4 = dir.join("out4");
+    assert_eq!(
+        v.extract_files_batch(
+            &["/docs/work/a.txt".into(), "/docs/other/d.txt".into()],
+            &out4,
+            None,
+            None
+        )
+        .unwrap()
+        .0,
+        2
+    );
+    assert!(out4.join("work/a.txt").exists());
+    assert!(out4.join("other/d.txt").exists());
+}
+
 // ───────────────── 分区 ─────────────────
 
 #[test]

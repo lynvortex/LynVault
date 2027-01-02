@@ -1,18 +1,25 @@
-//! 2.8.0：剪贴板保护 —— 保险柜打开期间全系统即时清空剪贴板（含 Win+V 历史）。
+//! 3.3.2：剪贴板保护 —— 按来源精准清理（仅清理由本应用写入的内容）。
 //!
 //! 工作方式：专用线程创建 message-only 窗口并 `AddClipboardFormatListener`；
-//! 任何程序（含本应用）向剪贴板放入内容时收到 `WM_CLIPBOARDUPDATE` →
-//! `EmptyClipboard` 清空当前剪贴板 + WinRT `Clipboard::ClearHistory()` 清除
-//! Win10 1809+ 的剪贴板历史。保险柜关闭时停止监听，系统剪贴板自动恢复
-//! 正常（没有真正的「系统剪贴板开关」，停止清空即是「重新开启」）。
+//! `WM_CLIPBOARDUPDATE` 到达时先判定剪贴板内容是否来源于本应用：
+//! 1. 私有格式 `LynVault.Secret`（`RegisterClipboardFormatW`）存在；
+//! 2. 剪贴板 owner 窗口所属进程是本进程，或是本进程派生的子进程/孙进程
+//!    （WebView2 的 `msedgewebview2.exe` 渲染/浏览器进程由宿主拉起，属后代进程）。
 //!
-//! 已知副作用（用户已确认接受）：开柜期间在其他软件里复制的内容也会被
-//! 即时清空。已清空内容无法恢复 —— 这正是该功能的目的（不留明文残留）。
+//! 仅当判定为「本应用来源」时：清一次 Win+V 历史（Windows 无选择性删除 API，
+//! 因此这一次会连带清掉历史中的其他条目），并启动 30 秒尾沿定时器；到期后若
+//! 剪贴板仍属于本应用则 `EmptyClipboard`。这样既给用户留出复制到目标应用粘贴
+//! 的时间，又避免明文长期滞留在剪贴板里。关柜/锁柜时 `stop()` 立即清掉尚未到期
+//! 的本应用内容。
 //!
+//! 其他来源（其他软件复制的任何内容）：取消本应用待清空计时并直接返回 ——
+//! 不调用 `EmptyClipboard`，不调用 `ClearHistory`，系统剪贴板完全不受影响。
+//!
+//! 私有格式接口 `mark_clipboard_secret()` 供后续显式「复制机密」命令打标使用。
 //! start() 非阻塞（只启动线程，不等待窗口就绪），保证开柜路径零延迟；
 //! stop() 发退出消息并 join 线程。非 Windows 平台为空实现。
 //!
-//! 2.8.2（M4）加固 —— message-only 窗口此前可被同会话恶意进程用固定类名
+//! 保留 2.8.2（M4）加固 —— message-only 窗口此前可被同会话恶意进程用固定类名
 //! 定位后杀死（发 `WM_APP+1` 冒充停止、发 `WM_CLOSE` 经 DefWindowProcW 销毁，
 //! 线程死亡后 start() 永久 no-op，防护全程静默失效）：
 //! 1. `WM_STOP` 处理加 `STOP_REQUESTED` 前置条件 —— 外部伪造消息按普通消息忽略；
@@ -21,23 +28,11 @@
 //!    （sleep 250ms，上限 60 次防风暴，超限放弃，下个开柜周期 start() 重新武装）；
 //! 4. 类名随机化（pid + 启动纳秒 + 序号），退出时 `UnregisterClassW` 防类泄漏；
 //! 5. `start()` 检测死亡线程并重新武装。
-//!
-//! 2.8.2（L6）：清理防抖 —— 剪贴板管理器类软件高频写入时每条
-//! `WM_CLIPBOARDUPDATE` 都执行 EmptyClipboard + ClearHistory 会形成全系统
-//! 清空风暴（WinRT RPC 洪水）。80ms 防抖：风暴窗口内更新置位 `PENDING_CLEAR`
-//! + `SetTimer` 尾沿定时器，`WM_TIMER` 统一补清。
-//!
-//! 2.8.2：回声检查竞态修复 —— 旧实现在 `EmptyClipboard` 之后才读序列号存储，
-//! 窗口期内其他程序抢先写入时存下的是「别人的」序列号，其对应的更新会被误判
-//! 为自己触发而跳过清空（明文残留）。现改为「清空前记 S0、清空后读 S1，
-//! 仅当 S1 == S0+1（其间无他人写入）才存储」，否则不存储，让排队的更新消息
-//! 重新触发清理。
 
 // 以下状态仅 Windows 实现使用；非 Windows 平台 start/stop 为空实现，静默即可
 #[cfg_attr(not(windows), allow(unused_imports, dead_code))]
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
-// 以下状态仅 Windows 实现使用；非 Windows 平台 start/stop 为空实现，静默即可
 #[cfg_attr(not(windows), allow(dead_code))]
 static LAST_CLEARED_SEQ: AtomicU32 = AtomicU32::new(0);
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -46,21 +41,24 @@ static GUARD_HWND: AtomicIsize = AtomicIsize::new(0);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 #[cfg_attr(not(windows), allow(dead_code))]
 static THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
-// 2.8.2（L6）防抖状态
-#[cfg_attr(not(windows), allow(dead_code))]
-static PENDING_CLEAR: AtomicBool = AtomicBool::new(false);
-#[cfg_attr(not(windows), allow(dead_code))]
-static LAST_CLEAR_MS: AtomicU64 = AtomicU64::new(0);
 #[cfg_attr(not(windows), allow(dead_code))]
 static CLASS_SEQ: AtomicU32 = AtomicU32::new(0);
+/// 本应用私有剪贴板格式 ID（RegisterClipboardFormatW 的返回值）
+#[cfg_attr(not(windows), allow(dead_code))]
+static SECRET_FORMAT: AtomicU32 = AtomicU32::new(0);
+/// 是否有本应用写入的剪贴板内容等待到期清空
+#[cfg_attr(not(windows), allow(dead_code))]
+static SECRET_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// L6：清空防抖窗口（毫秒）
+/// 本应用内容在剪贴板中的最长留存时间（毫秒）
 #[cfg(windows)]
-const CLEAR_DEBOUNCE_MS: u32 = 80;
-/// L6：防抖定时器 ID（SetTimer 的 nIDEvent，与 WM_TIMER 的 wparam 匹配）
+const SECRET_CLEAR_DELAY_MS: u32 = 30_000;
+/// 尾沿清空定时器 ID（SetTimer 的 nIDEvent，与 WM_TIMER 的 wparam 匹配）
 #[cfg(windows)]
 const CLEAR_TIMER_ID: usize = 1;
-
+/// 后代进程链最大回溯深度（覆盖 WebView2 宿主 → 浏览器进程 → 渲染进程）
+#[cfg(windows)]
+const MAX_ANCESTOR_DEPTH: u32 = 8;
 /// 启动剪贴板保护（幂等；2.8.2/M4：线程已死亡时重新武装）。
 /// 失败仅记日志 —— 剪贴板保护是尽力而为的附加防线，不阻塞开柜。
 pub fn start() {
@@ -81,6 +79,7 @@ pub fn start() {
         }
         STOP_REQUESTED.store(false, Ordering::Relaxed);
         GUARD_HWND.store(0, Ordering::Relaxed);
+        SECRET_PENDING.store(false, Ordering::Relaxed);
         match std::thread::Builder::new()
             .name("clipboard-guard".into())
             .spawn(event_loop)
@@ -91,7 +90,8 @@ pub fn start() {
     }
 }
 
-/// 停止剪贴板保护（幂等）。向监听线程发退出消息并回收线程。
+/// 停止剪贴板保护（幂等）。向监听线程发退出消息并回收线程；
+/// 退出前若仍有本应用来源的剪贴板内容，立即清空。
 pub fn stop() {
     #[cfg(windows)]
     {
@@ -110,20 +110,40 @@ pub fn stop() {
     }
 }
 
+/// 给当前剪贴板打上本应用私有格式标记。
+/// 供后续显式「复制机密到剪贴板」的命令在写完 `SetClipboardData` 后调用，
+/// 使守护线程即便在 owner 归属变化的情况下也能精准识别本应用内容。
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)] // 预留给后续显式「复制机密」命令调用
+pub fn mark_clipboard_secret() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, OpenClipboard, SetClipboardData,
+        };
+        let fmt = SECRET_FORMAT.load(Ordering::Relaxed);
+        if fmt == 0 {
+            return;
+        }
+        unsafe {
+            if OpenClipboard(HWND::default()).is_err() {
+                return;
+            }
+            // 私有格式允许 hMem = NULL（仅作为来源标记，不携带数据）
+            let _ = SetClipboardData(fmt, None);
+            let _ = CloseClipboard();
+        }
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 const WM_STOP: u32 = 0x8000 + 1; // WM_APP + 1：监听线程的自定义退出消息
 
 #[cfg(windows)]
-fn wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-#[cfg(windows)]
 fn event_loop() {
     const WM_CLIPBOARDUPDATE: u32 = 0x031D;
+    const WM_TIMER: u32 = 0x0113;
 
     // WinRT Clipboard::ClearHistory 需要已初始化的 COM 单元
     unsafe {
@@ -132,6 +152,14 @@ fn event_loop() {
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
         );
     }
+    SECRET_FORMAT.store(
+        unsafe {
+            windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!(
+                "LynVault.Secret"
+            ))
+        },
+        Ordering::Relaxed,
+    );
 
     // 2.8.2（M4）：外层重建循环 —— 内层消息循环因 GetMessageW 出错（-1）或
     // 窗口被销毁（0）退出时，重建监听窗口继续；上限 60 次防风暴。
@@ -165,24 +193,21 @@ fn event_loop() {
                 windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, hwnd, 0, 0)
             };
             // 2.8.2（M4）三态区分：-1 = 错误（重建），0 = WM_DESTROY（重建），
-            // 0 值消息按正常路径分发。旧实现 `r.0 <= 0` 把错误当退出，
-            // 线程死亡后防护静默失效。
-            if r.0 == -1 {
-                break; // 内层出错 → 重建
+            // >0 = 正常消息（含 WM_QUIT 以外的所有投递消息）
+            if r.0 <= 0 {
+                break;
             }
-            if r.0 == 0 {
-                break; // 窗口被销毁（外部 WM_DESTROY）→ 重建
-            }
-            if (msg.message == WM_STOP && STOP_REQUESTED.load(Ordering::Acquire))
-                || STOP_REQUESTED.load(Ordering::Acquire)
-            {
-                // 仅 STOP_REQUESTED 置位后的 WM_STOP 才是合法停止信号；
+            if STOP_REQUESTED.load(Ordering::Acquire) {
+                // 仅 STOP_REQUESTED 置位后才是合法停止信号；
                 // 外部伪造的 WM_APP+1 落到 else 分支按普通消息忽略
+                flush_secret();
                 stop = true;
                 break;
             }
             if msg.message == WM_CLIPBOARDUPDATE {
-                clear_clipboard_debounced();
+                on_clipboard_update();
+            } else if msg.message == WM_TIMER && msg.wParam.0 == CLEAR_TIMER_ID {
+                on_clear_timer();
             }
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
@@ -195,6 +220,7 @@ fn event_loop() {
         }
         destroy_guard_window(hwnd);
         GUARD_HWND.store(0, Ordering::Release);
+        SECRET_PENDING.store(false, Ordering::Relaxed);
         if stop {
             return;
         }
@@ -251,88 +277,168 @@ fn guard_class_name() -> Vec<u16> {
     wide
 }
 
-/// 2.8.2（L6）：带防抖的清空入口（WM_CLIPBOARDUPDATE 触发）。
-/// 风暴窗口（距上次真实清空 < 80ms）内只置位 PENDING_CLEAR 并设尾沿定时器，
-/// WM_TIMER 统一补清 —— 避免对剪贴板管理器类软件的每次写入都执行
-/// EmptyClipboard + WinRT ClearHistory 形成的 RPC 洪水。
+/// `WM_CLIPBOARDUPDATE`：先识别来源，只有本应用写入才介入。
 #[cfg(windows)]
-fn clear_clipboard_debounced() {
-    let now = wall_ms();
-    let last = LAST_CLEAR_MS.load(Ordering::Relaxed);
-    if last != 0 {
-        let delta = now.saturating_sub(last);
-        if delta < CLEAR_DEBOUNCE_MS as u64 {
-            PENDING_CLEAR.store(true, Ordering::Relaxed);
-            let hwnd = GUARD_HWND.load(Ordering::Relaxed);
-            if hwnd != 0 {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                        windows::Win32::Foundation::HWND(hwnd),
-                        CLEAR_TIMER_ID,
-                        CLEAR_DEBOUNCE_MS,
-                        None,
-                    );
-                }
-            }
-            return;
-        }
+fn on_clipboard_update() {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    // 回声检查：序列号未变说明仍是我们自己上次清空后的状态
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq != 0 && seq == LAST_CLEARED_SEQ.load(Ordering::Relaxed) {
+        return;
     }
-    do_clear_clipboard();
+
+    if is_vault_clipboard() {
+        SECRET_PENDING.store(true, Ordering::Relaxed);
+        arm_clear_timer();
+        // 仅在本应用写入时清一次 Win+V 历史（Windows 不提供选择性删除）
+        let _ = windows::ApplicationModel::DataTransfer::Clipboard::ClearHistory();
+    } else {
+        // 其他软件的内容：取消计时，完全不碰剪贴板
+        cancel_clear_timer();
+        SECRET_PENDING.store(false, Ordering::Relaxed);
+    }
 }
 
-/// WM_TIMER 触发的尾沿补清（由 wnd_proc 分发，监听线程内执行）
+/// `WM_TIMER` 尾沿：到期后若剪贴板仍属于本应用才清空。
 #[cfg(windows)]
 fn on_clear_timer() {
-    unsafe {
-        let hwnd = GUARD_HWND.load(Ordering::Relaxed);
-        if hwnd != 0 {
+    cancel_clear_timer();
+    if SECRET_PENDING.swap(false, Ordering::Relaxed) {
+        wipe_if_vault_clipboard();
+    }
+}
+
+/// 关柜/锁柜前的即时收尾：若仍有本应用内容未到期，立即清空。
+#[cfg(windows)]
+fn flush_secret() {
+    cancel_clear_timer();
+    if SECRET_PENDING.swap(false, Ordering::Relaxed) {
+        wipe_if_vault_clipboard();
+    }
+}
+
+#[cfg(windows)]
+fn arm_clear_timer() {
+    let hwnd = GUARD_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                windows::Win32::Foundation::HWND(hwnd),
+                CLEAR_TIMER_ID,
+                SECRET_CLEAR_DELAY_MS,
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cancel_clear_timer() {
+    let hwnd = GUARD_HWND.load(Ordering::Relaxed);
+    if hwnd != 0 {
+        unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
                 windows::Win32::Foundation::HWND(hwnd),
                 CLEAR_TIMER_ID,
             );
         }
     }
-    if PENDING_CLEAR.swap(false, Ordering::Relaxed) {
-        do_clear_clipboard();
-    }
 }
 
-/// 清空当前剪贴板 + Win+V 历史。2.8.2：回声检查修复为「S0/S1 对比」——
-/// 仅当清空动作本身是 S0→S1 之间的唯一变化时才记录回声序列号。
+/// 判定当前剪贴板内容是否来自本应用（私有格式标记 / owner 进程为本进程或其后代）。
 #[cfg(windows)]
-fn do_clear_clipboard() {
+fn is_vault_clipboard() -> bool {
+    use windows::Win32::System::DataExchange::{GetClipboardOwner, IsClipboardFormatAvailable};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let fmt = SECRET_FORMAT.load(Ordering::Relaxed);
+    if fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) }.is_ok() {
+        return true;
+    }
+    let owner = unsafe { GetClipboardOwner() };
+    if owner.0 == 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(owner, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
+    }
+    let self_pid = std::process::id();
+    if pid == self_pid {
+        return true;
+    }
+    is_descendant_of(pid, self_pid)
+}
+
+/// 沿 Toolhelp32 进程快照的父进程链向上回溯，判断 `pid` 是否为 `root_pid` 的后代。
+/// WebView2 的浏览器/渲染进程由本应用进程拉起，Ctrl+C 时剪贴板 owner 属于它们。
+#[cfg(windows)]
+fn is_descendant_of(mut pid: u32, root_pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return false;
+    };
+    let mut entries = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(snap) };
+
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some((_, parent)) = entries.iter().find(|(p, _)| *p == pid) else {
+            return false;
+        };
+        if *parent == root_pid {
+            return true;
+        }
+        if *parent == 0 || *parent == pid {
+            return false;
+        }
+        pid = *parent;
+    }
+    false
+}
+
+/// 仅在剪贴板仍属于本应用时清空当前剪贴板；带 2.8.2 的 S0/S1 回声序列号保护。
+#[cfg(windows)]
+fn wipe_if_vault_clipboard() {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
     };
-    // 清空前的基准序列号
-    // 3.1.1（审计修复）：旧实现连续读了两次并分别命名 seq_before / seq，
-    // 两次调用之间没有任何操作 —— 读者会误以为存在「清空前基准」与「当前值」
-    // 两个不同量。实际只有一次读有意义（S0），清空后的 S1 在下方单独读取。
-    let seq_before = unsafe { GetClipboardSequenceNumber() };
-    // 回声检查：序列号没变说明仍是上一轮我们自己清空后的状态
-    if seq_before != 0 && seq_before == LAST_CLEARED_SEQ.load(Ordering::Relaxed) {
+
+    if !is_vault_clipboard() {
         return;
     }
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
     unsafe {
         if OpenClipboard(HWND::default()).is_err() {
-            return; // 被其他程序短暂占用：下一条更新消息会再触发
+            return; // 被其他程序短暂占用：放弃本次（下一次复制会重新武装）
         }
         let emptied = EmptyClipboard();
         let _ = CloseClipboard();
         if emptied.is_ok() {
-            // 2.8.2 竞态修复：仅当「清空后序列号 == 清空前 + 1」（即两次读取
-            // 之间没有其他程序写入）时才记录 —— 否则不记录，让排队的
-            // WM_CLIPBOARDUPDATE 重新触发清理，明文不会被误判为回声而漏清
             let seq_after = GetClipboardSequenceNumber();
             if seq_after == seq_before.wrapping_add(1) {
                 LAST_CLEARED_SEQ.store(seq_after, Ordering::Relaxed);
             }
         }
     }
-    LAST_CLEAR_MS.store(wall_ms(), Ordering::Relaxed);
-    // Win+V 剪贴板历史（普通 EmptyClipboard 清不掉；1809 前的系统/未开历史会失败，忽略）
-    let _ = windows::ApplicationModel::DataTransfer::Clipboard::ClearHistory();
 }
 
 /// 创建 message-only 窗口（HWND_MESSAGE，永不可见）。
@@ -346,7 +452,6 @@ fn create_message_window() -> Result<windows::Win32::Foundation::HWND, String> {
         CreateWindowExW, DefWindowProcW, RegisterClassW, HWND_MESSAGE, WNDCLASSW,
     };
 
-    const WM_TIMER: u32 = 0x0113;
     const WM_CLOSE: u32 = 0x0010;
 
     unsafe extern "system" fn wnd_proc(
@@ -356,11 +461,6 @@ fn create_message_window() -> Result<windows::Win32::Foundation::HWND, String> {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            // 2.8.2（L6）：防抖尾沿定时器
-            WM_TIMER if wparam.0 == CLEAR_TIMER_ID => {
-                on_clear_timer();
-                LRESULT(0)
-            }
             // 2.8.2（M4）：拦截 WM_CLOSE —— DefWindowProcW 会销毁窗口，
             // 监听线程随之死亡，防护全程静默失效
             WM_CLOSE => LRESULT(0),

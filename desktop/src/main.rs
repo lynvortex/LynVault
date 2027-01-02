@@ -25,6 +25,8 @@ mod file_key;
 mod system_events;
 // 3.3.0：系统托盘与全局锁柜热键（Windows 实现；其它平台空实现）
 mod tray;
+// 3.3.2：文本编码探测与双向编解码（修复 GBK/UTF-16 等非 UTF-8 文本乱码且不可编辑）
+mod text_codec;
 
 use std::borrow::Cow;
 use std::fs::OpenOptions;
@@ -409,11 +411,12 @@ fn create_webview(
     #[cfg(windows)]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        // 浏览器快捷键（F5 刷新 / Ctrl+P 打印等）与默认右键菜单：WebView 视为
-        // 不可信渲染层，发布版全部关闭（debug 下保留右键菜单便于排查）
+        // 浏览器快捷键（F5 刷新 / Ctrl+P 打印等）与默认右键菜单（含「查看源代码」/
+        // 「检查」）：WebView 视为不可信渲染层，包括未开柜界面在内一律关闭，
+        // debug 下也不弹出 HTML 右键菜单；自定义菜单由前端实现
         builder
             .with_browser_accelerator_keys(false)
-            .with_default_context_menus(cfg!(debug_assertions))
+            .with_default_context_menus(false)
     };
     builder.build(window).map_err(|e| e.to_string())
 }

@@ -67,7 +67,7 @@ const DOD_PASSES: [Pass; 7] = [
     Pass::Random,
 ];
 
-/// 安全擦除 Vec<u8> 并释放
+/// 安全擦除 `Vec<u8>` 并释放
 pub fn secure_wipe_vec(mut v: Vec<u8>) {
     v.as_mut_slice().zeroize();
     v.clear();

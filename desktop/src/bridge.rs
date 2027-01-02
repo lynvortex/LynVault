@@ -177,8 +177,10 @@ const COMMANDS: &[&str] = &[
     "destroy_vault",
     "get_file_info",
     "load_file_content",
+    "load_text_content",
     "preview_office_file",
     "update_file_content",
+    "update_text_content",
     "scan_vault_files",
     "check_extract_all_dest",
     "extract_all_files",
@@ -673,6 +675,14 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 crate::commands::load_file_content(state, a.vpath).await?,
             ))
         }
+        "load_text_content" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                vpath: String,
+            }
+            let a: A = parse_args(cmd, args)?;
+            crate::commands::load_text_content(state, a.vpath).await
+        }
         "preview_office_file" => {
             #[derive(serde::Deserialize)]
             struct A {
@@ -694,6 +704,21 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
             }
             let a: A = parse_args(cmd, args)?;
             crate::commands::update_file_content(state, a.vpath, a.content_b64).await?;
+            Ok(Value::Null)
+        }
+        "update_text_content" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                vpath: String,
+                content_b64: String,
+                encoding: String,
+                #[serde(default)]
+                bom: bool,
+            }
+            let a: A = parse_args(cmd, args)?;
+            crate::commands::update_text_content(state, a.vpath, a.content_b64, a.encoding, a.bom)
+                .await?;
             Ok(Value::Null)
         }
         "get_file_icon" => {

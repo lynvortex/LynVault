@@ -25,6 +25,56 @@ type ExtractTarget = (
     ChunkLayout,
 );
 
+/// 3.3.2：批量提取所选条目的公共父目录（按路径段比较，逐段取最长公共前缀）。
+fn extract_common_parent(vpaths: &[String]) -> Vec<String> {
+    let parents: Vec<Vec<String>> = vpaths
+        .iter()
+        .map(|vp| {
+            let trimmed = vp.trim_matches('/');
+            let parent = match trimmed.rfind('/') {
+                Some(pos) => &trimmed[..pos],
+                None => "",
+            };
+            parent
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .collect();
+    let Some(first) = parents.first() else {
+        return Vec::new();
+    };
+    let mut common = first.clone();
+    for p in &parents[1..] {
+        let mut i = 0;
+        while i < common.len() && i < p.len() && common[i] == p[i] {
+            i += 1;
+        }
+        common.truncate(i);
+    }
+    common
+}
+
+/// 3.3.2：剥掉公共父目录前缀后再生成相对输出路径。
+/// 单个文件 / 同目录多选 → 直接落在目标目录根，不再多生成一层保险柜父文件夹；
+/// 选中文件夹 → 保留文件夹自身名称与内部层级；跨目录多选 → 保留彼此的相对层级。
+fn extract_stripped_rel_dir(vpath_trimmed: &str, common: &[String]) -> String {
+    let Some(pos) = vpath_trimmed.rfind('/') else {
+        return String::new();
+    };
+    let segs: Vec<&str> = vpath_trimmed[..pos]
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let skip = segs
+        .iter()
+        .zip(common.iter())
+        .take_while(|(a, b)| **a == b.as_str())
+        .count();
+    segs[skip..].join("/")
+}
+
 impl Vault {
     /// 2.4.1 新增（P1-12）：批量提取前的目标根目录准备（创建 + 规范化，只做一次）。
     /// 旧实现在 extract_file_inner 里对**每个文件**做 canonicalize，
@@ -486,6 +536,8 @@ impl Vault {
     /// 2.3.0 修复：`extract_files` 命令原先对每个文件重复 load_index，大数据量下退化 O(n²)。
     /// 2.4.1：目标目录只校验一次（P1-12）+ 摘要审计（P1-14）。
     /// 3.0.0（优化1）：回调语义同 extract_all_files。
+    /// 3.3.2：输出路径相对「所选条目的公共父目录」而非保险柜根 —— 在子文件夹下
+    /// 提取单文件不再多生成一层同名文件夹；文件夹自身层级与「提取全部」不受影响。
     pub fn extract_files_batch(
         &mut self,
         vpaths: &[String],
@@ -494,23 +546,23 @@ impl Vault {
         chunk_progress: Option<&dyn Fn(u64, u64)>,
     ) -> Result<(usize, usize, Vec<String>), VaultError> {
         let dest_abs = Self::prepare_dest_root(dest_folder)?;
+        let valid: Vec<String> = vpaths
+            .iter()
+            .map(|vp| vp.trim_end_matches('/').to_string())
+            .filter(|vp| !vp.is_empty() && vp != "/")
+            .collect();
+        let common_parent = extract_common_parent(&valid);
         let targets: Vec<ExtractTarget> = {
             let index = self.index_ref()?;
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut targets: Vec<ExtractTarget> = Vec::new();
-            for vp in vpaths {
-                let vp_norm = vp.trim_end_matches('/');
-                if vp_norm.is_empty() || vp_norm == "/" {
-                    continue;
-                }
+            for vp in &valid {
+                let vp_norm = vp.as_str();
                 if index.files.contains_key(vp_norm) {
                     if seen.insert(vp_norm.to_string()) {
                         let m = index.files.get(vp_norm).unwrap();
                         let vpath_trimmed = vp_norm.trim_matches('/');
-                        let rel_dir = match vpath_trimmed.rfind('/') {
-                            Some(pos) => vpath_trimmed[..pos].to_string(),
-                            None => String::new(),
-                        };
+                        let rel_dir = extract_stripped_rel_dir(vpath_trimmed, &common_parent);
                         targets.push((
                             vp_norm.to_string(),
                             rel_dir,
@@ -527,10 +579,7 @@ impl Vault {
                     for (fv, m) in &index.files {
                         if (fv.starts_with(&prefix) || fv == vp_norm) && seen.insert(fv.clone()) {
                             let vpath_trimmed = fv.trim_matches('/');
-                            let rel_dir = match vpath_trimmed.rfind('/') {
-                                Some(pos) => vpath_trimmed[..pos].to_string(),
-                                None => String::new(),
-                            };
+                            let rel_dir = extract_stripped_rel_dir(vpath_trimmed, &common_parent);
                             targets.push((
                                 fv.clone(),
                                 rel_dir,

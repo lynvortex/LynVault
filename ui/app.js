@@ -1,4 +1,4 @@
-// LynVault 3.3.1 主界面脚本（wry + tao 自封壳 + IPC 白名单桥接）
+// LynVault 3.3.2 主界面脚本（wry + tao 自封壳 + IPC 白名单桥接）
 // 通过 tauri-shim.js 提供的 __TAURI__ 兼容子集调用后端命令
 let invoke, tauriOpen, tauriSave;
 
@@ -505,6 +505,17 @@ function escapeAttr(s) {
     return escapeHtml(s);
 }
 
+// 3.3.2：UTF-8 文本 → base64（分块避免 fromCharCode 参数栈溢出）
+function encodeTextToBase64(str) {
+    const enc = new TextEncoder().encode(str);
+    let binStr = '';
+    const CHUNK = 0x8000;
+    for (let i = 0; i < enc.length; i += CHUNK) {
+        binStr += String.fromCharCode.apply(null, enc.subarray(i, i + CHUNK));
+    }
+    return btoa(binStr);
+}
+
 // 3.3.0（V-30）：文本预览/编辑器是否存在未保存修改（只读态或无 textarea 视为干净）
 function _hasDirtyTextEditor() {
     const ta = document.querySelector('#dialog-body textarea.txt-editor');
@@ -784,6 +795,10 @@ function showError(msg) {
         });
     });
 })();
+
+// 3.3.2：禁用 WebView 默认 HTML 右键菜单（解锁页等未开柜界面同样生效）；
+// 文件列表的自定义右键菜单在自己 handler 中已 stopPropagation，不受影响
+document.addEventListener('contextmenu', (e) => e.preventDefault());
 
 // ───────────────── 右键菜单（2.3.0 起动态构建）─────────────────
 // 文件/文件夹右键：打开/查看、提取（支持多选）、重命名、安全删除（支持多选）
@@ -1456,12 +1471,11 @@ async function viewFileInner(vpath, fileName) {
             return;
         }
 
-        // 2.4.1：load_file_content 改为返回 base64 字符串。
-        // 旧版 Tauri 1.x 把 Vec<u8> 序列化成 JSON 数字数组（每字节 3-5 个字符），
-        // 预览 5MB 图片要传几十 MB 文本；base64 只有 1.33× 膨胀。
-        const b64 = await invoke('load_file_content', { vpath });
-
+        // 3.3.2：load_file_content 仅用于图片（原始字节）；文本改走 load_text_content
+        // 一次解密 + 编码探测，避免重复解密与双倍 IPC 传输。
         if (imgExts.includes(ext)) {
+            // 2.4.1：base64 字符串（旧版 JSON 数字数组膨胀严重）
+            const b64 = await invoke('load_file_content', { vpath });
             const imageMimeTypes = {
                 png: 'image/png',
                 jpg: 'image/jpeg',
@@ -1492,50 +1506,55 @@ async function viewFileInner(vpath, fileName) {
         }
 
         if (textExts.includes(ext)) {
-            // 2.4.1：base64 → 字节 → UTF-8 文本
-            const bin = atob(b64);
-            const bytes = new Uint8Array(bin.length);
-            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            const EDIT_LIMIT = 4 * 1024 * 1024;
-            // 2.8.2（性能）：>4MB 必然只读 —— 先判门槛再解码，跳过 fatal 探测
-            // 的双重 TextDecoder；≤4MB 时保持 fatal 探测决定「可编辑 or 只读」
-            if (bytes.length > EDIT_LIMIT) {
-                const text = new TextDecoder('utf-8').decode(bytes);
+            // 3.3.2：后端统一探测编码（BOM / UTF-8 / UTF-16 / GB18030 等）并返回可编辑文本
+            const info = await invoke('load_text_content', { vpath });
+            const text = info.text || '';
+            if (!info.editable) {
                 const pre = document.createElement('pre');
                 pre.textContent = text;
-                showDialog('📄 ' + fileName + '（超过 4 MB，只读预览）', pre.outerHTML,
+                const note = document.createElement('p');
+                note.className = 'txt-enc-note';
+                note.textContent = info.note || '该文件仅支持只读预览';
+                showDialog('📄 ' + fileName + '（只读）', pre.outerHTML + note.outerHTML,
                     [{ text: '关闭', cls: 'btn-ok' }], true);
                 return;
             }
-            // 2.5.1 新增：fatal 解码探测 —— 非 UTF-8 文本（如 GBK）保存会破坏
-            // 原编码（替换字符 U+FFFD 固化），这类文件只读预览，不给编辑入口
-            let utf8Valid = true;
-            let text;
-            try {
-                text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-            } catch (e) {
-                utf8Valid = false;
-                text = new TextDecoder('utf-8').decode(bytes);
-            }
-            if (!utf8Valid) {
-                const pre = document.createElement('pre');
-                pre.textContent = text;
-                showDialog('📄 ' + fileName, pre.outerHTML, [{ text: '关闭', cls: 'btn-ok' }], true);
-                return;
-            }
+            const origEnc = info.encoding || 'UTF-8';
+            const origBom = !!info.bom;
             const taId = 'txt-edit-' + Date.now();
+            const encId = 'txt-enc-' + Date.now();
             const ta = document.createElement('textarea');
             ta.id = taId;
             ta.className = 'txt-editor';
             ta.readOnly = true;
             ta.spellcheck = false;
-            // 2.8.0：记录 vpath —— 空闲自动锁定时自动保存需要知道写回哪个文件
+            // 2.8.0 / 3.3.2：记录 vpath 与原编码 —— 空闲自动锁定自动保存时按同编码写回
             ta.dataset.vpath = vpath;
-            ta.dataset.original = text; // 原始内容（自动保存前判断是否有改动）
+            ta.dataset.original = text;
+            ta.dataset.encoding = origEnc;
+            ta.dataset.bom = origBom ? '1' : '0';
+            ta.dataset.saveEncoding = origEnc;
             // 内容用文本子节点承载：.value 属性不会序列化进 outerHTML，
             // 经 dialog-body.innerHTML 重建后会丢失；文本节点会被正确转义并还原
             ta.appendChild(document.createTextNode(text));
 
+            const encList = [...new Set([origEnc, 'UTF-8', 'GB18030', 'UTF-16LE', 'Big5', 'Shift_JIS'])];
+            const optsHtml = encList.map(e => {
+                const label = e === origEnc ? e + '（原编码）' : (e === 'UTF-8' ? 'UTF-8（推荐）' : e);
+                return '<option value="' + escapeAttr(e) + '">' + escapeHtml(label) + '</option>';
+            }).join('');
+            const barHtml = '<div class="txt-enc-bar"><span>原编码：' + escapeHtml(origEnc)
+                + (origBom ? '（含 BOM）' : '') + '</span><label>保存编码 <select id="'
+                + encId + '" class="txt-enc-select">' + optsHtml + '</select></label>'
+                + (info.note ? '<span class="txt-enc-tip">' + escapeHtml(info.note) + '</span>' : '')
+                + '</div>';
+
+            const currentSaveEncoding = () => {
+                const sel = document.getElementById(encId);
+                const enc = sel ? sel.value : (ta.dataset.saveEncoding || origEnc);
+                ta.dataset.saveEncoding = enc;
+                return enc;
+            };
             const startEdit = () => {
                 const el = document.getElementById(taId);
                 if (!el) return false;
@@ -1551,28 +1570,24 @@ async function viewFileInner(vpath, fileName) {
             const saveEdit = async () => {
                 const el = document.getElementById(taId);
                 if (!el) return true;
-                // UTF-8 编码 → 分块 base64（避免 fromCharCode 一次传超长参数栈溢出）
-                const enc = new TextEncoder().encode(el.value);
-                let binStr = '';
-                const CHUNK = 0x8000;
-                for (let i = 0; i < enc.length; i += CHUNK) {
-                    binStr += String.fromCharCode.apply(null, enc.subarray(i, i + CHUNK));
-                }
+                const enc = currentSaveEncoding();
+                const bom = origBom && enc === origEnc;
                 try {
-                    await invoke('update_file_content', { vpath, contentB64: btoa(binStr) });
+                    await invoke('update_text_content', {
+                        vpath, contentB64: encodeTextToBase64(el.value), encoding: enc, bom
+                    });
                     await listFolder(state.currentFolder); // 刷新大小显示
-                    setStatus('已保存：' + fileName);
+                    setStatus('已保存：' + fileName + '（' + enc + '）');
                     return true; // 关闭对话框
                 } catch (e) {
                     // 2.8.2：非破坏性错误 —— 旧 showError 会整体替换 #dialog-body，
-                    // textarea 连同用户未保存的编辑一起被清空（注释声称"保留编辑
-                    // 内容"与实际行为相反）。改为对话框内追加错误条。
-                    showDialogError('保存失败：' + e + '\n（编辑内容已保留，可重试或复制后关闭）');
+                    // textarea 连同用户未保存的编辑一起被清空。改为对话框内追加错误条。
+                    showDialogError('保存失败：' + e + '\n（编辑内容已保留，可改选 UTF-8 或复制后关闭）');
                     return false; // 保留编辑内容让用户重试
                 }
             };
 
-            showDialog('📄 ' + fileName, ta.outerHTML, [
+            showDialog('📄 ' + fileName, ta.outerHTML + barHtml, [
                 { text: '编辑', cls: 'btn-cancel', action: startEdit },
                 { text: '保存', cls: 'btn-ok', action: saveEdit },
                 { text: '关闭', cls: 'btn-cancel' },
@@ -2063,13 +2078,15 @@ async function autoLockVault() {
     const ta = document.querySelector('#dialog-body textarea.txt-editor');
     if (ta && !ta.readOnly && ta.dataset.vpath && ta.value !== ta.dataset.original) {
         try {
-            const enc = new TextEncoder().encode(ta.value);
-            let binStr = '';
-            const CHUNK = 0x8000;
-            for (let i = 0; i < enc.length; i += CHUNK) {
-                binStr += String.fromCharCode.apply(null, enc.subarray(i, i + CHUNK));
-            }
-            await invoke('update_file_content', { vpath: ta.dataset.vpath, contentB64: btoa(binStr) });
+            const origEnc = ta.dataset.encoding || 'UTF-8';
+            const saveEnc = ta.dataset.saveEncoding || origEnc;
+            const bom = ta.dataset.bom === '1' && saveEnc === origEnc;
+            await invoke('update_text_content', {
+                vpath: ta.dataset.vpath,
+                contentB64: encodeTextToBase64(ta.value),
+                encoding: saveEnc,
+                bom
+            });
             savedNote = '（编辑内容已自动保存）';
         } catch (e) {
             // 2.8.2：自动保存失败 → 不关柜（旧实现仅状态栏一句话就继续关柜，

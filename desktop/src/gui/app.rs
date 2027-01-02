@@ -43,6 +43,10 @@ enum PreviewKind {
         editable: bool,
         dirty: bool,
         note: Option<String>,
+        /// 探测到的原编码与 BOM，切换保存编码时用
+        encoding: String,
+        bom: bool,
+        save_encoding: String,
     },
     Office,
     /// 无法内置预览（音视频 / 压缩包 / 二进制）—— 只显示提示
@@ -582,13 +586,29 @@ impl LynVaultApp {
             // 3.2.1：与主界面一致 —— 有未保存的文本编辑时先加密保存，再关柜
             let dirty_edit = self.preview.as_ref().and_then(|p| match &p.kind {
                 PreviewKind::Text {
-                    editable, dirty, ..
-                } if *editable && *dirty => Some((p.vpath.clone(), p.text.clone())),
+                    editable,
+                    dirty,
+                    encoding,
+                    bom,
+                    save_encoding,
+                    ..
+                } if *editable && *dirty => Some((
+                    p.vpath.clone(),
+                    p.text.clone(),
+                    save_encoding.clone(),
+                    *bom && save_encoding == encoding,
+                )),
                 _ => None,
             });
-            if let Some((vpath, content)) = dirty_edit {
+            if let Some((vpath, content, encoding, bom)) = dirty_edit {
                 self.lock_after_save = true;
-                self.busy = Some(op_save_text(self.shared.clone(), vpath, content));
+                self.busy = Some(op_save_text(
+                    self.shared.clone(),
+                    vpath,
+                    content,
+                    encoding,
+                    bom,
+                ));
                 self.progress = None;
                 self.bytes_progress = None;
                 self.status = "空闲超时：正在保存未保存的编辑并关闭保险柜…".into();
@@ -929,6 +949,17 @@ impl LynVaultApp {
                     };
                     s.error = None;
                 }
+                if kind == OpKind::SettingsSave {
+                    // 保存成功后自动关闭设置窗口，结果落到状态栏；
+                    // 失败分支在 Err 中保留窗口并显示错误，便于修改重试。
+                    let msg = if v.anti_screenshot && !anti_applied {
+                        "设置已保存，但当前系统不支持防截屏保护"
+                    } else {
+                        "设置已保存"
+                    };
+                    self.status = msg.into();
+                    self.settings = None;
+                }
             }
             Ok(OpPayload::DuressStatus {
                 marked,
@@ -1030,7 +1061,10 @@ impl LynVaultApp {
                     content,
                     editable,
                     note,
+                    encoding,
+                    bom,
                 } => {
+                    let save_encoding = encoding.clone();
                     self.preview = Some(PreviewUi {
                         vpath,
                         name,
@@ -1041,6 +1075,9 @@ impl LynVaultApp {
                             editable,
                             dirty: false,
                             note,
+                            encoding,
+                            bom,
+                            save_encoding,
                         },
                     });
                     self.status.clear();
@@ -3447,14 +3484,21 @@ impl LynVaultApp {
             self.bytes_progress = None;
         }
         let mut open = s.open;
+        let mut submit_now = false;
+        let idle = self.idle();
+        // 3.3.2：设置内容较高（尤其展开「口令确认」时），旧实现无高度上限且
+        // 禁用滚动，居中锚定会把标题栏 × 顶出屏幕上方、底部按钮被裁切。
+        // 限高 + 垂直滚动 + 视口约束，保证标题栏 × 与保存按钮始终可见可达。
+        let max_settings_h = (ctx.screen_rect().height() - 32.0).max(280.0);
         egui::Window::new("设置")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(420.0)
+            .max_height(max_settings_h)
+            .vscroll(true)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                let idle = self.idle();
                 if let Some(n) = &s.notice {
                     ui.colored_label(theme::ACCENT_A, n);
                 }
@@ -3518,12 +3562,19 @@ impl LynVaultApp {
                     ui.separator();
                     ui.heading("口令确认");
                     ui.label("降低安全设置需要验证当前分区密码（保险柜打开时生效）");
-                    ui.add(
+                    let pw_resp = ui.add(
                         egui::TextEdit::singleline(&mut s.confirm_pw)
                             .password(true)
                             .desired_width(260.0)
                             .hint_text("当前分区密码"),
                     );
+                    // 3.3.2：单行密码框按回车即确认保存（egui 回车会 surrender_focus，
+                    // 不会再触发主界面列表的 Enter 快捷键）
+                    if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        s.notice = None;
+                        s.error = None;
+                        submit_now = true;
+                    }
                 }
 
                 ui.separator();
@@ -3544,22 +3595,7 @@ impl LynVaultApp {
                     if theme::primary_button(ui, "保存设置", idle).clicked() {
                         s.notice = None;
                         s.error = None;
-                        if s.wipe && !s.wipe_confirmed {
-                            self.modal = Some(Modal::ConfirmWipeSource { enable_at: None });
-                        } else {
-                            self.busy = Some(op_settings_save(
-                                self.shared.clone(),
-                                s.autolock,
-                                s.anti_screenshot,
-                                s.window_width,
-                                s.window_height,
-                                s.wipe,
-                                s.confirm_pw.clone(),
-                                None,
-                            ));
-                            self.progress = None;
-                            self.bytes_progress = None;
-                        }
+                        submit_now = true;
                     }
                     if ui
                         .add_enabled(idle, egui::Button::new("启用为便携模式"))
@@ -3618,6 +3654,24 @@ impl LynVaultApp {
                 ui.separator();
                 ui.weak(format!("LynVault {} · GUI 版", env!("CARGO_PKG_VERSION")));
             });
+        if submit_now && idle && s.open {
+            if s.wipe && !s.wipe_confirmed {
+                self.modal = Some(Modal::ConfirmWipeSource { enable_at: None });
+            } else {
+                self.busy = Some(op_settings_save(
+                    self.shared.clone(),
+                    s.autolock,
+                    s.anti_screenshot,
+                    s.window_width,
+                    s.window_height,
+                    s.wipe,
+                    s.confirm_pw.clone(),
+                    None,
+                ));
+                self.progress = None;
+                self.bytes_progress = None;
+            }
+        }
         s.open = open;
         if s.open {
             self.settings = Some(s);
@@ -3773,6 +3827,9 @@ impl LynVaultApp {
                     editable,
                     dirty,
                     note,
+                    encoding,
+                    bom,
+                    save_encoding,
                 } => {
                     if let Some(n) = note {
                         ui.colored_label(theme::WARNING, n);
@@ -3795,6 +3852,23 @@ impl LynVaultApp {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
+                        ui.weak(format!("原编码：{}", encoding));
+                        if *bom {
+                            ui.weak("含 BOM");
+                        }
+                        if *editable && *editing {
+                            egui::ComboBox::from_label("保存编码")
+                                .selected_text(save_encoding.as_str())
+                                .show_ui(ui, |ui| {
+                                    for enc in crate::text_codec::SAVE_ENCODINGS {
+                                        ui.selectable_value(
+                                            save_encoding,
+                                            (*enc).to_string(),
+                                            *enc,
+                                        );
+                                    }
+                                });
+                        }
                         if *editable {
                             if *editing {
                                 if ui.button("保存到保险柜").clicked() {
@@ -3818,11 +3892,26 @@ impl LynVaultApp {
         if save_requested {
             let vpath = preview.vpath.clone();
             let content = preview.text.clone();
+            let (encoding, bom) = match &preview.kind {
+                PreviewKind::Text {
+                    encoding,
+                    bom,
+                    save_encoding,
+                    ..
+                } => (save_encoding.clone(), *bom && save_encoding == encoding),
+                _ => ("UTF-8".into(), false),
+            };
             if let PreviewKind::Text { dirty, .. } = &mut preview.kind {
                 *dirty = false;
             }
             self.preview = Some(preview);
-            self.busy = Some(op_save_text(self.shared.clone(), vpath, content));
+            self.busy = Some(op_save_text(
+                self.shared.clone(),
+                vpath,
+                content,
+                encoding,
+                bom,
+            ));
             self.progress = None;
             self.bytes_progress = None;
         } else if discard_requested {
