@@ -1,7 +1,7 @@
 //! LynVault 核心库 - 抗取证加密保险柜
 //!
 //! 提供保险柜的创建、认证、分区管理、文件索引的加解密等功能。
-//! 所有敏感数据均实现零化擦除。
+//! 会话密钥等敏感数据实现零化擦除（索引明文缓冲/审计键/Office 派生中间密钥/GUI 口令亦逐步收敛到 Zeroizing 纪律，见 3.3.3 L-01..L-05）。
 
 pub mod audit;
 /// 3.1.1（审计修复）：分块布局几何的叶子模块（无 vault / index 依赖）。
@@ -31,6 +31,6 @@ pub use error::VaultError;
 pub use index::{FileMeta, Index};
 pub use vault::{
     is_vault_file, read_lock_info, read_vault_file_key_salt, read_vault_salt, ContentSearchHit,
-    ImportFilesReport, ImportFolderReport, IntegrityIssue, LockInfo, PartitionInfo, SearchHit,
-    Vault, CONTENT_SEARCH_MAX_FILE, VAULT_MAGIC,
+    ImportConflictPolicy, ImportFilesReport, ImportFolderReport, IntegrityIssue, LockInfo,
+    PartitionInfo, SearchHit, Vault, CONTENT_SEARCH_MAX_FILE, VAULT_MAGIC,
 };

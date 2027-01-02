@@ -221,11 +221,57 @@ pub fn fatal_startup_error(title: &str, msg: &str) {
     }
 }
 
+/// 3.3.3（H-04）：拖出导出前的**原生**确认框（不经过 WebView）。
+/// 返回 true = 用户确认。这是「把保险柜明文解密到临时目录供系统拖拽」的
+/// 用户授权点 —— 被攻陷的 WebView 无法伪造原生框的确认。
+pub fn confirm_drag_export(item_count: usize) -> bool {
+    #[cfg(windows)]
+    {
+        fn to_wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND,
+        };
+        let title = to_wide("拖出确认");
+        let msg = to_wide(&format!(
+            "将把所选 {} 项临时解密到本机私有目录供拖拽，拖拽结束后自动安全擦除。\n\
+             继续拖出前请确认没有他人在观看屏幕。",
+            item_count
+        ));
+        let r = unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND,
+            )
+        };
+        r == IDOK
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = item_count;
+        false
+    }
+}
+
 /// 打开外部链接。原 Tauri capabilities 的 opener 白名单：
 /// 仅允许 `https://github.com/lynvortex/LynVault*`，此处逐字保留。
+/// 3.3.3（L-16 修复）：前缀之后必须紧跟 `/`、`?` 或 `#`（或恰好等于前缀对应
+/// 的仓库主页）—— 旧实现纯字符串 starts_with 会放行
+/// `https://github.com/lynvortex/LynVault-evil` 这类同名前缀钓鱼仓库。
 pub fn open_external_url(url: &str) -> Result<(), String> {
     const ALLOWED_PREFIX: &str = "https://github.com/lynvortex/LynVault";
     if !url.starts_with(ALLOWED_PREFIX) {
+        return Err("不允许打开该链接".into());
+    }
+    // L-16：前缀边界检查 —— 前缀后的第一个字符必须是路径/查询/片段分隔符，
+    // 或 URL 恰好结束（仓库主页本身）。`LynVault-evil` / `LynVaultX` 被拒绝。
+    let rest = &url[ALLOWED_PREFIX.len()..];
+    if !(rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+    {
         return Err("不允许打开该链接".into());
     }
     // 拒绝控制字符 / 空白，避免参数注入到 shell 类打开器

@@ -32,7 +32,7 @@ pub use fs_util::is_vault_file;
 pub use header::{read_lock_info, read_vault_file_key_salt, read_vault_salt, LockInfo};
 pub use maintenance::CONTENT_SEARCH_MAX_FILE;
 pub use maintenance::{ContentSearchHit, IntegrityIssue, SearchHit};
-pub use ops_import::{ImportFilesReport, ImportFolderReport};
+pub use ops_import::{ImportConflictPolicy, ImportFilesReport, ImportFolderReport};
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -81,6 +81,9 @@ pub struct Vault {
     /// 2.4.1 新增：审计条目有未落盘的变更（关闭时才需要补一次 save_index，
     /// 避免旧实现 close() 无条件全量重写索引 + 7-pass 擦旧索引的开销）。
     pub(crate) audit_dirty: bool,
+    /// 3.3.3（L-07）：本次打开是否从 .hdr.journal 恢复了头部（成功认证后
+    /// 写入审计并复位）
+    pub(crate) journal_restored: bool,
 
     /// 3.0.0（可选文件密钥二因子）：当前分区是否以「响应混合 KEK」包裹。
     /// 打开时由实际匹配的解包路径判定（混合路径命中 = true）；change_password
@@ -191,9 +194,24 @@ impl Vault {
         self.file = None;
         self.path = None;
         // 清理索引缓存（含明文审计字符串/路径），避免敏感数据残留在堆上
+        // 3.3.3（L-01 修复）：HashMap::clear 只移除元素、不覆写键值 String 的
+        // 堆缓冲 —— 随后 drop 把内存块原样归还分配器，文件路径 / vpath /
+        // 审计事件文本仍完整留在堆页上。现在 drop 前逐条 zeroize。
         if let Some(mut idx) = self.cached_index.take() {
-            idx.files.clear();
-            idx.folders.clear();
+            use zeroize::Zeroize;
+            for (mut k, mut m) in idx.files.drain() {
+                k.zeroize();
+                m.name.zeroize();
+                if let Some(t) = m.aad_tag.as_mut() {
+                    t.zeroize();
+                }
+            }
+            for (mut k, _) in idx.folders.drain() {
+                k.zeroize();
+            }
+            for e in idx.audit.iter_mut() {
+                e.event.zeroize();
+            }
             idx.audit.clear();
         }
         // 3.0.0：LockedKey 的 Drop 自带解锁 + 清零，take 即完成清理
@@ -205,6 +223,7 @@ impl Vault {
         self.active_partition = None;
         self.audit = None;
         self.audit_dirty = false;
+        self.journal_restored = false;
         self.file_key_wrapped = false;
         self.file_key_salt = [0u8; 32];
     }

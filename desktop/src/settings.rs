@@ -1,12 +1,16 @@
 //! 2.8.0：轻量设置持久化（主题 / 自动锁定时长 / 窗口尺寸 / 防截屏开关）。
 //!
 //! 设计要点：
-//! - **配置文件不含任何敏感信息**（无密码、无路径、无保险柜历史），明文 JSON
-//!   存放不会造成抗取证死角；
-//! - 3.2.0 起改为 LYCFG 容器落盘（config_codec.rs）：防 `anti_screenshot: false`
+//! - **配置文件不含任何敏感信息**（无密码、无路径、无保险柜历史）；
+//! - 3.2.0 起为 LYCFG 容器落盘（config_codec.rs）：防 `anti_screenshot: false`
 //!   / `autolock_minutes: 0` 这类**合法值域内**的危险篡改 —— 固定安装走 DPAPI
 //!   （加密 + 防伪造），便携模式走 HMAC（防篡改、跨机器可用）；
-//! - 旧版明文 settings.json 启动时自动迁移到容器格式（原路径原位转写）；
+//! - 3.3.3（H-01 修复）：**旧版明文配置不再自动迁移**。旧实现把任何不带
+//!   LYCFG 魔数的文件当旧版明文解析并主动用正确密钥重签为合法容器，等于让
+//!   攻击者把危险布尔值（`wipe_source_after_import: true` 等）直接植入配置。
+//!   现在明文一律按「疑似篡改」拒绝：记日志并回退安全默认值（防截屏开、
+//!   2 分钟自动锁、关闭源擦除）；如确有 3.2.0 之前的明文配置需要保留，请在
+//!   保险柜解锁态下重新启用持久化设置（应用会用容器格式重写）。
 //! - 位置二选一，由用户在设置界面显式启用：
 //!   - **便携模式**：exe 同目录（settings.json 跟随 exe，适配 U 盘）；
 //!   - **固定安装**：%APPDATA%\LynVault（适配 Program Files 等只读安装位置）；
@@ -173,8 +177,10 @@ fn preferred_mode(path: &std::path::Path) -> Mode {
 /// 读取当前生效配置；未启用或解析失败返回 None（调用方回退默认值）。
 /// 3.2.0：走 LYCFG 容器 ——
 /// - 容器校验失败（篡改/损坏）→ 记日志 + None（回默认值，默认在安全侧）；
-/// - 旧版明文 → 解析成功后按**原路径**自动迁移为容器格式（迁移失败仅记
-///   日志，明文继续可用 —— 下次保存时自然转正）。
+/// - 3.3.3（H-01 修复）：旧版明文（无 LYCFG 魔数）**不再自动迁移** —— 旧实现
+///   会用正确密钥把攻击者植入的明文重签成合法容器（持久化
+///   `wipe_source_after_import` 等危险值）。现在一律拒绝并回退安全默认值；
+///   迁移若确有需要，由用户在解锁态下通过设置界面显式重启用持久化完成。
 pub fn load_active() -> Option<(PathBuf, Settings)> {
     let path = active_config_path()?;
     let raw = std::fs::read(&path).ok()?;
@@ -191,23 +197,12 @@ pub fn load_active() -> Option<(PathBuf, Settings)> {
             let settings: Settings = serde_json::from_str(&text).ok()?;
             Some((path, settings.sanitized()))
         }
-        Ok(Decoded::LegacyPlaintext(bytes)) => {
-            let text = String::from_utf8(bytes).ok()?;
-            let settings: Settings = serde_json::from_str(&text).ok()?;
-            let settings = settings.sanitized();
-            // 旧明文 → 容器（best-effort：失败不阻塞本次读取）
-            let mode = preferred_mode(&path);
-            let blob = serde_json::to_string(&settings)
-                .ok()
-                .and_then(|s| config_codec::encode(s.as_bytes(), mode).ok());
-            if let Some(blob) = blob {
-                if let Err(e) = save_blob_at(&path, &blob) {
-                    log::warn!("配置迁移到 LYCFG 容器失败（明文继续可用）: {}", e);
-                } else {
-                    log::info!("配置已迁移到 LYCFG 容器格式");
-                }
-            }
-            Some((path, settings))
+        Ok(Decoded::LegacyPlaintext(_)) => {
+            log::warn!(
+                "配置为旧版明文格式，已拒绝采用并回退默认值（H-01：明文不再自动迁移；\
+                 如需保留请在解锁态下于设置界面重新启用持久化）"
+            );
+            None
         }
     }
 }

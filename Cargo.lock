@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "LynVault"
-version = "3.3.2"
+version = "3.3.3"
 dependencies = [
  "base64 0.22.1",
  "eframe",
@@ -26,6 +26,8 @@ dependencies = [
  "tray-icon",
  "vault-core",
  "windows 0.57.0",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "winreg",
  "wry",
  "zeroize",
@@ -4876,7 +4878,7 @@ dependencies = [
 
 [[package]]
 name = "vault-core"
-version = "3.3.2"
+version = "3.3.3"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",

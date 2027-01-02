@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 use super::theme;
 use super::{
@@ -134,6 +135,8 @@ struct AdminUi {
     duress_alias: String,
     duress_pw: String,
     duress_keyfile: Option<String>,
+    /// 3.3.3（M-11）：目标分区自己的文件密钥二因子所需的文件（目标分区盐派生）
+    duress_file_key: Option<String>,
     duress_drill_pw: String,
     duress_drill_keyfile: Option<String>,
     duress_scrub_pw: String,
@@ -177,6 +180,7 @@ impl AdminUi {
             duress_alias: String::new(),
             duress_pw: String::new(),
             duress_keyfile: None,
+            duress_file_key: None,
             duress_drill_pw: String::new(),
             duress_drill_keyfile: None,
             duress_scrub_pw: String::new(),
@@ -327,6 +331,16 @@ pub struct LynVaultApp {
     autolock_retry_at: Option<Instant>,
 }
 
+/// 3.3.3（L-05）：应用退出时清零解锁 / 新建流程中残留的口令缓冲
+///（旧实现无 Drop，口令以普通 drop 归还堆分配器）
+impl Drop for LynVaultApp {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        self.password2.zeroize();
+    }
+}
+
 impl LynVaultApp {
     pub fn new(
         _cc: &eframe::CreationContext<'_>,
@@ -439,8 +453,8 @@ impl LynVaultApp {
     fn goto_unlock(&mut self, path: String, is_new: bool) {
         self.unlock_path = path.clone();
         self.unlock_is_new = is_new;
-        self.password.clear();
-        self.password2.clear();
+        self.password.zeroize();
+        self.password2.zeroize();
         self.keyfile = None;
         self.file_key = None;
         self.use_file_key = false;
@@ -571,7 +585,10 @@ impl LynVaultApp {
     }
 
     fn check_autolock(&mut self) {
-        if self.screen != Screen::Main || !self.vault_is_open() || !self.idle() {
+        // 3.3.3（M-06 修复）：自动锁定不再被模态框阻止 —— 旧实现 idle()
+        // 含 modal.is_none()，用户开着（带未保存编辑的）对话框思考超过时限
+        // 永不锁定；锁定本身可以关掉模态框，只需避免在后台操作进行中打断
+        if self.screen != Screen::Main || !self.vault_is_open() || self.busy.is_some() {
             return;
         }
         if self.autolock_minutes == 0 {
@@ -1655,9 +1672,9 @@ impl LynVaultApp {
                     .add_enabled(self.idle(), egui::Button::new("返回"))
                     .clicked()
                 {
-                    // 口令不残留
-                    self.password.clear();
-                    self.password2.clear();
+                    // 3.3.3（L-05）：真正清零口令缓冲（clear 只置零长度）
+                    self.password.zeroize();
+                    self.password2.zeroize();
                     self.screen = Screen::Launcher;
                     self.start_scan();
                 }
@@ -1685,8 +1702,8 @@ impl LynVaultApp {
             let fk = self.file_key.clone();
             let use_fk = self.use_file_key && fk.is_some();
             self.busy = Some(op_create(self.shared.clone(), path, pw, kf, use_fk, fk));
-            self.password.clear();
-            self.password2.clear();
+            self.password.zeroize();
+            self.password2.zeroize();
         } else {
             self.unlock_error = None;
             let path = self.unlock_path.clone();
@@ -1695,7 +1712,7 @@ impl LynVaultApp {
             let fk = self.file_key.clone();
             let use_fk = self.use_file_key;
             self.busy = Some(op_open(self.shared.clone(), path, pw, kf, fk, use_fk));
-            self.password.clear();
+            self.password.zeroize();
         }
         self.progress = None;
         self.bytes_progress = None;
@@ -2491,7 +2508,7 @@ impl LynVaultApp {
                     } else {
                         let cur = std::mem::take(&mut admin.cur_pw);
                         let new = std::mem::take(&mut admin.new_pw);
-                        admin.new_pw2.clear();
+                        admin.new_pw2.zeroize();
                         admin.error = None;
                         self.busy = Some(op_change_password(
                             self.shared.clone(),
@@ -2757,6 +2774,7 @@ impl LynVaultApp {
                             admin.duress_alias.clone(),
                             std::mem::take(&mut admin.duress_pw),
                             admin.duress_keyfile.clone(),
+                            admin.duress_file_key.clone(),
                         ));
                         self.progress = None;
                         self.bytes_progress = None;
@@ -2773,6 +2791,7 @@ impl LynVaultApp {
                             admin.duress_alias.clone(),
                             std::mem::take(&mut admin.duress_pw),
                             admin.duress_keyfile.clone(),
+                            admin.duress_file_key.clone(),
                         ));
                         self.progress = None;
                         self.bytes_progress = None;
@@ -3459,6 +3478,7 @@ impl LynVaultApp {
                             st.wipe,
                             st.confirm_pw.clone(),
                             ea,
+                            self.keyfile.clone(),
                         ));
                         self.progress = None;
                         self.bytes_progress = None;
@@ -3618,6 +3638,7 @@ impl LynVaultApp {
                                 s.wipe,
                                 s.confirm_pw.clone(),
                                 Some(crate::settings::ConfigLocation::Portable),
+                                self.keyfile.clone(),
                             ));
                             self.progress = None;
                             self.bytes_progress = None;
@@ -3644,6 +3665,7 @@ impl LynVaultApp {
                                 s.wipe,
                                 s.confirm_pw.clone(),
                                 Some(crate::settings::ConfigLocation::AppData),
+                                self.keyfile.clone(),
                             ));
                             self.progress = None;
                             self.bytes_progress = None;
@@ -3667,6 +3689,7 @@ impl LynVaultApp {
                     s.wipe,
                     s.confirm_pw.clone(),
                     None,
+                    self.keyfile.clone(),
                 ));
                 self.progress = None;
                 self.bytes_progress = None;

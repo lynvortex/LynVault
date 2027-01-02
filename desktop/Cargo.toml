@@ -1,6 +1,6 @@
 [package]
 name = "LynVault"
-version = "3.3.2"
+version = "3.3.3"
 edition = "2021"
 # cargo-deny licenses 门禁要求 manifest 显式声明（与仓库根 LICENSE 一致）
 license = "Apache-2.0"
@@ -60,7 +60,10 @@ egui = "0.29"
 raw-window-handle = "0.6"
 
 # Windows 专属依赖：系统图标读取 + .lyt 文件关联自注册 + 防截屏 + 已知目录 + 外部链接
-# 3.2.0：Tauri 移除后统一使用 windows 0.57（不再与 tauri 内部 windows 版本并存）
+# 3.3.3（L-23 修正）：windows 0.57（主界面 / GDI / DPAPI）与 windows-drag
+# 0.62（原生 OLE 拖出的 #[implement] 宏需要）当前**并存双栈** —— 旧注释
+# 「统一 0.57 不再并存」与实际依赖声明矛盾。收敛到单版本需要把拖出适配回
+# 0.57 或整体升级（见审计 L-23 的评估建议），在收敛前如实记录。
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.57", features = [
     "Win32_Foundation",
@@ -81,6 +84,20 @@ windows = { version = "0.57", features = [
     "ApplicationModel_DataTransfer",
     "Foundation",
 ] }
+# 3.3.3：原生拖出（IDataObject/IDropSource）与 wry/tao 同用 windows 0.62，
+# 其 #[implement] 宏在 crate 根引用 windows_core 0.62
+windows-drag = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
+windows-core = "0.62"
 winreg = "0.52"
 # 3.3.0：系统托盘（菜单 / 图标）与全局锁柜热键 Ctrl+Alt+L（Windows 优先）
 tray-icon = { version = "0.25", default-features = false }

@@ -10,9 +10,9 @@ use zeroize::{Zeroize, Zeroizing};
 // commands.rs 曾是 2796 行 / 45 个命令的单文件，媒体协议与 Windows GDI 句柄
 // 守卫都与命令挤在一起 —— 协议层无法单测，review 面也无法收敛。现把两块
 // **零耦合**的自洽子系统移出，并对 main.rs 保持原有可见性。
-// 命令宏会在**定义处**生成隐藏的 `__cmd__*` 辅助项，`generate_handler!` 因此
-// 必须引用完整路径（`commands::media::mint_media_token`）—— 两个子模块对 crate
-// 可见；非命令的协议入口仍按原路径 re-export。
+// 3.3.3（L-26 修正）：项目 3.2.0 起已改用自写 bridge.rs RPC 分发器（不再有
+// Tauri 命令宏 / generate_handler!）—— bridge.rs 按完整路径引用这里的命令
+// 函数；两个子模块对 crate 可见，非命令的协议入口按原路径 re-export。
 pub(crate) mod icon;
 pub(crate) mod media;
 
@@ -21,10 +21,16 @@ pub(crate) use media::clear_media_tokens;
 
 // ───────────────── 全局状态 ─────────────────
 
-/// 全局状态：保险柜实例 + 认证频率限制
+/// 全局状态：保险柜实例 + 认证失败限速
 pub struct AppState {
     vault: Mutex<Option<Vault>>,
-    last_auth_attempt: Mutex<Option<Instant>>,
+    /// 3.3.3（M-01 修复）：认证冷却改为「按用途分类的失败时间戳」——
+    /// 旧实现是所有敏感命令共用的单槽位且每次调用（哪怕成功）都刷新 3 秒
+    /// 计时，导致开柜成功后 3 秒内改密/启用二因子、连续给两个 Office 输密码
+    /// 预览等正常流程互相拒绝。现在只有**真正的口令认证失败**才记录时间戳，
+    /// 成功的认证/派生不刷新冷却；不同业务（开柜 vs Office 文档密码 vs 设置
+    /// 降级确认）使用独立槽位。
+    auth_failures: Mutex<Vec<(&'static str, Instant)>>,
 }
 
 /// 2.8.2（H2）：对话框令牌表 —— dialog_pick_files / dialog_pick_folder 弹出
@@ -88,6 +94,66 @@ pub(crate) fn session_file_key_response(
 /// 3.0.1（F16）：对话框令牌有效期 —— 正常流程（选完即导入/提取）远短于此
 const DIALOG_TOKEN_TTL: Duration = Duration::from_secs(600);
 
+/// 3.3.3：重复文件覆盖确认令牌条目 —— 绑定「源路径 + 目标目录 + 冲突虚拟路径」
+type ConflictApproval = (String, Vec<String>, String, Vec<String>, Instant);
+
+/// 3.3.3：重复文件覆盖确认令牌 —— 前端弹窗展示冲突清单后才签发，
+/// 导入命令凭令牌启用 Overwrite 策略。
+static CONFLICT_TOKENS: Mutex<Vec<ConflictApproval>> = Mutex::new(Vec::new());
+
+fn register_conflict_approval(
+    paths: Vec<String>,
+    dest_base: String,
+    conflicts: Vec<String>,
+) -> Result<String, String> {
+    use rand::RngCore;
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    let token: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+    let mut guard = CONFLICT_TOKENS
+        .lock()
+        .map_err(|_| "内部状态不可用".to_string())?;
+    guard.retain(|(_, _, _, _, issued)| issued.elapsed() < DIALOG_TOKEN_TTL);
+    // 3.3.3（M-07 附带修复）：边界统一为 >= 64
+    if guard.len() >= 64 {
+        guard.remove(0);
+    }
+    guard.push((token.clone(), paths, dest_base, conflicts, Instant::now()));
+    Ok(token)
+}
+
+/// 消费式核验覆盖确认令牌：路径、目标目录与冲突清单须完全一致
+fn verify_conflict_approval(
+    token: &str,
+    paths: &[String],
+    dest_base: &str,
+    conflicts: &[String],
+) -> Result<(), String> {
+    let mut guard = CONFLICT_TOKENS
+        .lock()
+        .map_err(|_| "内部状态不可用".to_string())?;
+    let pos = guard
+        .iter()
+        .position(|(t, _, _, _, _)| ct_eq_str(t, token))
+        .ok_or_else(|| "覆盖确认令牌无效或已使用，请重新确认".to_string())?;
+    let (registered_paths, registered_base, registered_conflicts, issued) = {
+        let (_, p, b, c, i) = &guard[pos];
+        (p.clone(), b.clone(), c.clone(), *i)
+    };
+    if issued.elapsed() >= DIALOG_TOKEN_TTL {
+        guard.remove(pos);
+        return Err("覆盖确认令牌无效或已使用，请重新确认".to_string());
+    }
+    if registered_paths != paths
+        || registered_base != dest_base
+        || registered_conflicts != conflicts
+    {
+        return Err("覆盖确认与目标不一致，请重新确认".to_string());
+    }
+    guard.remove(pos);
+    Ok(())
+}
+
 /// 2.8.2（H2）：主进程侧记录的真实拖放载荷（main.rs 的 on_window_event 写入）。
 /// 拖放导入不再信任 WebView 字符串 —— 命令要求传入路径与该载荷排序后完全一致。
 static DROPPED_PATHS: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -113,30 +179,52 @@ pub(crate) fn ensure_local_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 消费拖放载荷：与传入路径做「排序后完全一致」比较，不符或缺失即拒绝
+/// 核验拖放载荷：与传入路径做「排序后完全一致」比较，不符或缺失即拒绝
+fn dropped_paths_match(paths: &[String]) -> Result<(), String> {
+    let guard = match DROPPED_PATHS.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let recorded = match guard.as_ref() {
+        Some(r) => r,
+        None => return Err("没有已记录的拖放操作（请通过窗口拖放触发导入）".to_string()),
+    };
+    let mut a = recorded.clone();
+    let mut b = paths.to_vec();
+    a.sort();
+    b.sort();
+    if a != b {
+        return Err("拖放路径与主进程记录不一致（请求可能被伪造）".to_string());
+    }
+    Ok(())
+}
+
+/// 消费拖放载荷：3.3.3（M-07 修复）在同一次 `DROPPED_PATHS.lock()` 临界区内
+/// 完成「比对路径一致 → take 并确认确实消费到载荷」—— 旧实现先释放锁再重新
+/// 加锁 `guard.take()` 且丢弃返回值：两个并发请求同时通过比对后，第二个
+/// take() 拿到 None 仍返回 Ok，同一载荷被导入两次（并发源擦除风险）。
 fn take_dropped_paths_matches(paths: &[String]) -> Result<(), String> {
     let mut guard = match DROPPED_PATHS.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    // 3.1.1（审计修复）：先比对、通过后才消费 —— 旧实现在比较之前就 take()，
-    // 一次不匹配的请求（含被攻陷 WebView 的探测）会把主进程记录的真实拖放
-    // 载荷焚毁，用户正当的拖放导入随即失败、必须重新拖一次。
-    {
-        let recorded = match guard.as_ref() {
-            Some(r) => r,
-            None => return Err("没有已记录的拖放操作（请通过窗口拖放触发导入）".to_string()),
-        };
-        let mut a = recorded.clone();
-        let mut b = paths.to_vec();
-        a.sort();
-        b.sort();
-        if a != b {
-            return Err("拖放路径与主进程记录不一致（请求可能被伪造）".to_string());
-        }
+    let recorded = guard
+        .as_ref()
+        .ok_or_else(|| "没有已记录的拖放操作（请通过窗口拖放触发导入）".to_string())?;
+    let mut a = recorded.clone();
+    let mut b = paths.to_vec();
+    a.sort();
+    b.sort();
+    if a != b {
+        return Err("拖放路径与主进程记录不一致（请求可能被伪造）".to_string());
     }
-    guard.take();
+    guard.take().ok_or_else(|| "拖放载荷已被消费".to_string())?;
     Ok(())
+}
+
+/// 3.3.3：不消费的拖放载荷核验（冲突预检用 —— 弹窗确认后仍需真正导入）
+fn peek_dropped_paths_matches(paths: &[String]) -> Result<(), String> {
+    dropped_paths_match(paths)
 }
 
 /// 登记路径并签发一次性令牌
@@ -152,7 +240,8 @@ fn register_dialog_paths(paths: Vec<String>) -> Result<String, String> {
     // 3.0.1（F16）：先清理过期令牌（peek 不消费，旧条目否则无限期滞留）
     guard.retain(|(_, _, issued)| issued.elapsed() < DIALOG_TOKEN_TTL);
     // 防御：令牌表无限膨胀（恶意高频调用对话框命令），超限时最旧条目淘汰
-    if guard.len() > 64 {
+    // 3.3.3（M-07 附带修复）：边界统一为 >= 64（旧实现 > 64 可存到 65 条）
+    if guard.len() >= 64 {
         guard.remove(0);
     }
     guard.push((token.clone(), paths, Instant::now()));
@@ -245,8 +334,8 @@ fn lock_vault<'a>(state: &'a AppState) -> Result<std::sync::MutexGuard<'a, Optio
 
 fn lock_cooldown<'a>(
     state: &'a AppState,
-) -> Result<std::sync::MutexGuard<'a, Option<Instant>>, String> {
-    match state.last_auth_attempt.lock() {
+) -> Result<std::sync::MutexGuard<'a, Vec<(&'static str, Instant)>>, String> {
+    match state.auth_failures.lock() {
         Ok(guard) => Ok(guard),
         Err(poisoned) => Ok(poisoned.into_inner()),
     }
@@ -256,30 +345,42 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             vault: Mutex::new(None),
-            last_auth_attempt: Mutex::new(None),
+            auth_failures: Mutex::new(Vec::new()),
         }
     }
 
     /// 2.8.2：轻量查询保险柜是否打开（空闲锁看门狗用，锁中毒可恢复）
     ///（空闲锁看门狗目前仅 Windows；非 Windows 平台允许 dead_code）
+    /// 3.3.3（L-22 修复）：同时校验内部 is_open() —— 改密升级/碎片整理回滚
+    /// 失败时 Vault 内部 file=None 而 guard 仍是 Some，旧实现会谎报「已打开」。
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn vault_open(&self) -> bool {
+        let open = |g: &Option<Vault>| g.as_ref().is_some_and(|v| v.is_open());
         match self.vault.lock() {
-            Ok(g) => g.is_some(),
-            Err(p) => p.into_inner().is_some(),
+            Ok(g) => open(&g),
+            Err(p) => open(&p.into_inner()),
         }
     }
 
-    /// 检查认证冷却（防止暴力破解绕过 per-instance 限制）
-    fn check_auth_cooldown(&self) -> Result<(), String> {
-        let mut guard = lock_cooldown(self)?;
-        if let Some(last) = *guard {
-            if last.elapsed() < Duration::from_secs(3) {
+    /// 检查认证冷却（3.3.3 M-01：按用途独立、只针对真正的失败记录）
+    fn check_auth_cooldown(&self, purpose: &'static str) -> Result<(), String> {
+        let guard = lock_cooldown(self)?;
+        if let Some((_, t)) = guard.iter().rev().find(|(p, _)| *p == purpose) {
+            if t.elapsed() < Duration::from_secs(3) {
                 return Err("请稍后再试（冷却中）".into());
             }
         }
-        *guard = Some(Instant::now());
         Ok(())
+    }
+
+    /// 记录一次真正的口令认证失败（3.3.3 M-01：仅失败路径调用）
+    fn record_auth_failure(&self, purpose: &'static str) {
+        if let Ok(mut guard) = lock_cooldown(self) {
+            guard.push((purpose, Instant::now()));
+            if guard.len() > 64 {
+                guard.remove(0);
+            }
+        }
     }
 }
 
@@ -351,7 +452,7 @@ pub async fn create_vault(
         // 2.8.1：冷却检查移入内层闭包 —— 旧实现它在零化作用域之外 `?` 提前返回，
         // 密码未经 zeroize 就被丢弃
         let result: Result<(), String> = (|| {
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             // 3.0.0（M-1）：UNC / 设备路径守卫
             ensure_local_path(&path)?;
             // 3.0.0（H-1 审计修复）：必须凭后端对话框令牌 —— 被攻陷的 WebView
@@ -382,25 +483,79 @@ pub async fn create_vault(
                     .as_deref()
                     .ok_or("缺少对话框令牌（请通过「新建保险柜」对话框选择位置）")?;
                 verify_dialog_paths(token, std::slice::from_ref(&path))?;
-                // 2.4.1（P2-20）：Vault::create 成功即进入已解锁会话
-                // （旧流程 create 后再 open_and_authenticate 要重复 8 次 Argon2id）
+                let dest = Path::new(&path);
+                // 3.3.3（M-03 修复）：目标已是保险柜文件时提前拒绝（与
+                // Vault::create 的覆盖防线一致）
+                if dest.exists() && vault_core::is_vault_file(dest) {
+                    return Err(
+                        "目标路径已存在一个保险柜文件，拒绝覆盖（请选择其他位置或先手动删除）"
+                            .into(),
+                    );
+                }
+                // 3.3.3（M-03 修复）：原子化「创建 + 启用二因子」—— 先在**同目录
+                // 随机临时文件**中完整创建并启用 2FA，全部成功落盘后再替换到用户
+                // 选定路径；任何失败路径都擦除并删除临时文件，磁盘上不再遗留
+                // 「仅口令可开、完全未启用二因子」的孤儿柜。文件密钥响应在启用前
+                // 先做可读性预检，减少进入创建流程后的失败面。
+                use rand::RngCore;
+                let mut nb = [0u8; 8];
+                rand::rngs::OsRng.fill_bytes(&mut nb);
+                let hex: String = nb.iter().map(|b| format!("{:02x}", b)).collect();
+                let tmp_path = dest
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .join(format!(".lynvault-new-{}.lyt", hex));
+                let mut vault = Vault::default();
+                let setup: Result<Option<Zeroizing<[u8; 20]>>, String> = (|| {
+                    vault
+                        .create(&tmp_path, &password, key_data.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    let fk_resp = match fk_path {
+                        Some(ref p) => {
+                            let meta = std::fs::metadata(p)
+                                .map_err(|e| format!("文件密钥不可读: {}", e))?;
+                            if !meta.is_file() {
+                                return Err("文件密钥不可用（不是普通文件）".into());
+                            }
+                            let salt =
+                                vault.file_key_challenge_salt().map_err(|e| e.to_string())?;
+                            let resp = compute_file_key_response(p, &salt)?;
+                            // 3.3.1：复用既有 enable_file_key_2fa 头部重包机制启用二因子
+                            vault
+                                .enable_file_key_2fa(&password, key_data.as_deref(), &resp)
+                                .map_err(|e| e.to_string())?;
+                            Some(resp)
+                        }
+                        None => None,
+                    };
+                    // 完整落盘并释放临时文件句柄，才能 rename
+                    vault.close();
+                    Ok(fk_resp)
+                })();
+                if let Err(e) = setup {
+                    let _ = vault_core::wipe::dod_erase(&tmp_path, None);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+                let fk_resp = setup.unwrap();
+                // 替换到用户选定路径（覆盖已在保存对话框确认过的旧文件）
+                if dest.exists() {
+                    if let Err(e) = std::fs::remove_file(dest) {
+                        let _ = vault_core::wipe::dod_erase(&tmp_path, None);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(format!("替换目标文件失败: {}", e));
+                    }
+                }
+                if let Err(e) = std::fs::rename(&tmp_path, dest) {
+                    let _ = vault_core::wipe::dod_erase(&tmp_path, None);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("保险柜文件落位失败: {}", e));
+                }
+                // 以最终路径重新打开会话（顺带验证成品柜完整可开）
                 let mut vault = Vault::default();
                 vault
-                    .create(Path::new(&path), &password, key_data.as_deref())
+                    .open_and_authenticate(dest, &password, key_data.as_deref(), fk_resp.as_deref())
                     .map_err(|e| e.to_string())?;
-                // 3.3.1：复用既有 enable_file_key_2fa 头部重包机制启用二因子 ——
-                // 零格式变更、与「文件密钥…」管理入口生成的保险柜完全兼容。
-                let fk_resp = match fk_path {
-                    Some(ref p) => {
-                        let salt = vault.file_key_challenge_salt().map_err(|e| e.to_string())?;
-                        let resp = compute_file_key_response(p, &salt)?;
-                        vault
-                            .enable_file_key_2fa(&password, key_data.as_deref(), &resp)
-                            .map_err(|e| e.to_string())?;
-                        Some(resp)
-                    }
-                    None => None,
-                };
                 let mut guard = lock_vault(state)?;
                 // 3.0.1（#11 修复）：顶替已打开会话前先正常关闭旧会话并作废
                 // 媒体令牌 —— 与 open_vault 的 L-10/F16 不变量对齐（旧实现直接
@@ -415,7 +570,9 @@ pub async fn create_vault(
                 }
                 // 2.8.0：保险柜已打开 → 启动剪贴板保护（开柜期间即时清空）
                 crate::clipboard_guard::start();
-                // 3.0.0（优化2）：新会话作废旧媒体令牌
+                // 3.3.3（M-17 修复）：新会话作废旧媒体令牌 —— 旧实现只有注释
+                // 没有调用，旧令牌在 15 分钟有效期内可跨柜读取同名 vpath
+                clear_media_tokens();
                 Ok(())
             })();
             if let Some(kd) = key_data {
@@ -452,7 +609,7 @@ pub async fn open_vault(
     run_blocking(&state, "open_vault", move |state| {
         // 2.8.1：冷却检查移入内层（同 create_vault，覆盖密码零化）
         let result: Result<usize, String> = (|| {
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             // 3.0.0（M-1）：UNC / 设备路径守卫
             ensure_local_path(&path)?;
             // 3.0.1（#7 修复，对齐 get_lock_info 的 F9）：扩展名门 —— 非法
@@ -489,18 +646,30 @@ pub async fn open_vault(
                 ) {
                     Ok(i) => i,
                     Err(e) => {
-                        let generic = match e {
+                        let (generic, is_auth_failure) = match e {
                             vault_core::VaultError::AuthFailed => {
-                                "密码或密钥文件不正确".to_string()
+                                ("密码或密钥文件不正确".to_string(), true)
                             }
-                            vault_core::VaultError::Locked => {
-                                "保险柜已锁定（连续失败次数过多），请稍后再试".to_string()
+                            vault_core::VaultError::Locked => (
+                                "保险柜已锁定（连续失败次数过多），请稍后再试".to_string(),
+                                true,
+                            ),
+                            vault_core::VaultError::AlreadyOpen => {
+                                ("保险柜已打开".to_string(), false)
                             }
-                            vault_core::VaultError::AlreadyOpen => "保险柜已打开".to_string(),
-                            _ => "密码或密钥文件不正确，或保险柜文件不可用".to_string(),
+                            _ => (
+                                "密码或密钥文件不正确，或保险柜文件不可用".to_string(),
+                                false,
+                            ),
                         };
                         log::warn!("open_vault 失败（细节仅入日志）: {}", e);
-                        clear_session_file_key_response();
+                        // 3.3.3（M-01 修复）：只有真正的口令认证失败才触发冷却；
+                        // 3.3.3（M-02 修复）：失败分支不再清空会话文件密钥响应 ——
+                        // 此处 `state.vault` 尚未被替换，旧柜 A 的会话响应被清空
+                        // 会让用户此后对柜 A 的改密/二因子操作全部报错。
+                        if is_auth_failure {
+                            state.record_auth_failure("vault");
+                        }
                         return Err(generic);
                     }
                 };
@@ -541,13 +710,11 @@ pub async fn close_vault(state: Arc<AppState>) -> Result<(), String> {
             v.close(); // 2.4.1：清理索引缓存 + 审计补落盘，再释放会话
         }
         *guard = None;
-        clear_session_file_key_response();
-        // 2.8.0：会话已结束 → 停止剪贴板保护（系统剪贴板恢复正常）
-        crate::clipboard_guard::stop();
-        // 3.0.0（优化2）：媒体令牌作废
-        clear_media_tokens();
-        // 3.3.0：取消进行中的内容搜索
-        CONTENT_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // 3.3.3（M-17）：统一会话收尾（剪贴板守护 / 文件密钥响应 / 媒体令牌 /
+        // 内容搜索代次）
+        cleanup_session_extras();
+        // 3.3.3（H-04）：关柜时清扫遗留的拖出临时明文目录
+        sweep_drag_dirs();
         Ok(())
     })
     .await
@@ -878,6 +1045,128 @@ pub async fn dialog_pick_file_key() -> Result<serde_json::Value, String> {
     })
 }
 
+/// 3.3.3：把拖放路径分流为 (普通文件, 目录, 错误, 保险柜文件)。
+/// check_import_conflicts（预检）与 import_dropped_paths（实际导入）共用同一分流，
+/// 保证弹窗列出的冲突与真正导入的目标集合一致。
+fn split_dropped_paths(paths: Vec<String>) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+    let (vault_files, normal_paths): (Vec<String>, Vec<String>) =
+        paths.into_iter().partition(|p| {
+            let path = Path::new(p);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("lyt") || s.eq_ignore_ascii_case("vault"))
+                .unwrap_or(false);
+            ext && !crate::single_instance::is_remote_or_device_path(p)
+                && vault_core::is_vault_file(path)
+        });
+    let mut dir_paths = Vec::new();
+    let mut file_paths = Vec::new();
+    let mut errors = Vec::new();
+    for p in normal_paths {
+        let path = Path::new(&p);
+        if path.is_dir() {
+            dir_paths.push(p);
+        } else if path.is_file() {
+            file_paths.push(p);
+        } else {
+            errors.push(format!("跳过 '{}': 不是有效文件或目录", p));
+        }
+    }
+    (file_paths, dir_paths, errors, vault_files)
+}
+
+/// 3.3.3：导入前预检重复文件冲突，供前端弹窗询问「覆盖 / 跳过 / 取消」。
+/// 预检不消费对话框 / 拖放令牌；仅当确有冲突时签发一次性覆盖确认令牌，
+/// 与后续导入命令的 source_paths + dest_base + conflicts 逐条绑定。
+pub async fn check_import_conflicts(
+    state: Arc<AppState>,
+    paths: Vec<String>,
+    dest_base: String,
+    mode: String,
+    token: Option<String>,
+) -> Result<serde_json::Value, String> {
+    run_blocking(&state, "check_import_conflicts", move |state| {
+        let guard = lock_vault(state)?;
+        let vault = guard.as_ref().ok_or("保险柜未打开")?;
+        let conflicts = match mode.as_str() {
+            "files" => {
+                let t = token.ok_or("缺少对话框令牌")?;
+                let registered = peek_dialog_paths(&t)?;
+                if paths.is_empty() || registered != paths {
+                    return Err("传入路径与对话框登记不一致".to_string());
+                }
+                vault
+                    .import_files_conflicts(&paths, &dest_base)
+                    .map_err(|e| e.to_string())?
+            }
+            "folder" => {
+                let t = token.ok_or("缺少对话框令牌")?;
+                let registered = peek_dialog_paths(&t)?;
+                if paths.len() != 1 || registered != paths {
+                    return Err("传入路径与对话框登记不一致".to_string());
+                }
+                vault
+                    .import_folder_conflicts(Path::new(&paths[0]), &dest_base)
+                    .map_err(|e| e.to_string())?
+            }
+            "dropped" => {
+                peek_dropped_paths_matches(&paths)?;
+                let (file_paths, dir_paths, _errors, _vault_files) =
+                    split_dropped_paths(paths.clone());
+                let mut all = vault
+                    .import_files_conflicts(&file_paths, &dest_base)
+                    .map_err(|e| e.to_string())?;
+                for d in &dir_paths {
+                    all.extend(
+                        vault
+                            .import_folder_conflicts(Path::new(d), &dest_base)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                all.sort();
+                all.dedup();
+                all
+            }
+            _ => return Err("无效的冲突预检模式".into()),
+        };
+        let overwrite_token = if conflicts.is_empty() {
+            None
+        } else {
+            Some(register_conflict_approval(
+                paths.clone(),
+                dest_base.clone(),
+                conflicts.clone(),
+            )?)
+        };
+        Ok(serde_json::json!({
+            "conflicts": conflicts,
+            "overwriteToken": overwrite_token,
+        }))
+    })
+    .await
+}
+
+/// 解析导入命令的冲突处理策略并按需核验一次性覆盖确认令牌
+fn resolve_import_policy(
+    conflict_action: Option<&str>,
+    overwrite_token: Option<&str>,
+    paths: &[String],
+    dest_base: &str,
+    conflicts: &[String],
+) -> Result<vault_core::ImportConflictPolicy, String> {
+    match conflict_action {
+        Some("skip") => Ok(vault_core::ImportConflictPolicy::Skip),
+        Some("overwrite") => {
+            let token = overwrite_token.ok_or("缺少覆盖确认令牌")?;
+            verify_conflict_approval(token, paths, dest_base, conflicts)?;
+            Ok(vault_core::ImportConflictPolicy::Overwrite)
+        }
+        None | Some("reject") => Ok(vault_core::ImportConflictPolicy::Reject),
+        _ => Err("无效的冲突处理策略".into()),
+    }
+}
+
 /// 2.4.1 新增（P0-2）：批量导入文件。
 /// 单次索引加密落盘替代 N 次（旧版前端循环 import_file 时每个文件都全量重写索引 + 10 次 fsync）。
 /// 返回 { ok, fail, errors } 供前端展示结果（2.8.2：失败明细真实可达）。
@@ -886,18 +1175,34 @@ pub async fn import_files_batch(
     token: Option<String>,
     src_paths: Vec<String>,
     dest_base: String,
+    conflict_action: Option<String>,
+    overwrite_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     run_blocking(&state, "import_files_batch", move |state| {
         // 2.8.2（H2）：令牌核验（消费式）
         let token = token.ok_or("缺少对话框令牌（请通过「导入文件」对话框选择）")?;
         verify_dialog_paths(&token, &src_paths)?;
+        let policy = {
+            let guard = lock_vault(state)?;
+            let vault = guard.as_ref().ok_or("保险柜未打开")?;
+            let conflicts = vault
+                .import_files_conflicts(&src_paths, &dest_base)
+                .map_err(|e| e.to_string())?;
+            resolve_import_policy(
+                conflict_action.as_deref(),
+                overwrite_token.as_deref(),
+                &src_paths,
+                &dest_base,
+                &conflicts,
+            )?
+        };
         // 3.3.0：导入期间持锁，擦除源文件放到释放保险柜锁之后（7-pass 可能很慢，
         // 不能阻塞其他命令）；仅擦除成功导入的普通文件。
         let report = {
             let mut guard = lock_vault(state)?;
             let vault = guard.as_mut().ok_or("保险柜未打开")?;
             vault
-                .import_files_batch_report(
+                .import_files_batch_report_with_policy(
                     &src_paths,
                     &dest_base,
                     Some(&make_progress_fn(
@@ -906,6 +1211,7 @@ pub async fn import_files_batch(
                         "filesTotal",
                     )),
                     None,
+                    policy,
                 )
                 .map_err(|e| e.to_string())?
         };
@@ -922,6 +1228,7 @@ pub async fn import_files_batch(
         Ok(serde_json::json!({
             "ok": report.ok,
             "fail": report.fail,
+            "skippedConflicts": report.skipped_conflicts,
             "errors": report.errors,
             "wiped": wiped,
             "wipeDirs": wipe_dirs,
@@ -936,15 +1243,31 @@ pub async fn import_folder(
     token: Option<String>,
     src_folder: String,
     dest_base: String,
+    conflict_action: Option<String>,
+    overwrite_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     run_blocking(&state, "import_folder", move |state| {
         let token = token.ok_or("缺少对话框令牌（请通过「导入文件夹」对话框选择）")?;
         verify_dialog_paths(&token, std::slice::from_ref(&src_folder))?;
+        let policy = {
+            let guard = lock_vault(state)?;
+            let vault = guard.as_ref().ok_or("保险柜未打开")?;
+            let conflicts = vault
+                .import_folder_conflicts(Path::new(&src_folder), &dest_base)
+                .map_err(|e| e.to_string())?;
+            resolve_import_policy(
+                conflict_action.as_deref(),
+                overwrite_token.as_deref(),
+                std::slice::from_ref(&src_folder),
+                &dest_base,
+                &conflicts,
+            )?
+        };
         let report = {
             let mut guard = lock_vault(state)?;
             let vault = guard.as_mut().ok_or("保险柜未打开")?;
             vault
-                .import_folder_report(
+                .import_folder_report_with_policy(
                     Path::new(&src_folder),
                     &dest_base,
                     Some(&make_progress_fn(
@@ -952,6 +1275,7 @@ pub async fn import_folder(
                         "filesDone",
                         "filesTotal",
                     )),
+                    policy,
                 )
                 .map_err(|e| e.to_string())?
         };
@@ -970,6 +1294,7 @@ pub async fn import_folder(
             "ok": report.ok,
             "fail": report.fail,
             "skippedSymlinks": report.skipped,
+            "skippedConflicts": report.skipped_conflicts,
             "errors": report.errors,
             "wiped": wiped,
             "wipeDirs": wipe_dirs,
@@ -987,6 +1312,8 @@ pub async fn import_dropped_paths(
     state: Arc<AppState>,
     paths: Vec<String>,
     dest_base: String,
+    conflict_action: Option<String>,
+    overwrite_token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     run_blocking(&state, "import_dropped_paths", move |state| {
         // 3.0.0（R4）：先确认柜已打开再消费拖放载荷 —— 旧顺序在柜未开时白白
@@ -997,53 +1324,59 @@ pub async fn import_dropped_paths(
                 return Err("保险柜未打开".into());
             }
         }
-        // 2.8.2（H2）：核验拖放载荷
+        // 2.8.2（H2）：先核验再消费拖放载荷（冲突弹窗期间不焚毁）
+        dropped_paths_match(&paths)?;
+        let (file_paths, dir_paths, mut errors, vault_files) = split_dropped_paths(paths.clone());
+        let policy = {
+            let guard = lock_vault(state)?;
+            let vault = guard.as_ref().ok_or("保险柜未打开")?;
+            let mut conflicts = vault
+                .import_files_conflicts(&file_paths, &dest_base)
+                .map_err(|e| e.to_string())?;
+            for d in &dir_paths {
+                conflicts.extend(
+                    vault
+                        .import_folder_conflicts(Path::new(d), &dest_base)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            conflicts.sort();
+            conflicts.dedup();
+            resolve_import_policy(
+                conflict_action.as_deref(),
+                overwrite_token.as_deref(),
+                &paths,
+                &dest_base,
+                &conflicts,
+            )?
+        };
         take_dropped_paths_matches(&paths)?;
-        let (imported_files, imported_folders, errors, files_to_wipe, vault_files) = {
+        let (imported_files, imported_folders, files_to_wipe, skipped_conflicts) = {
             let mut guard = lock_vault(state)?;
             let vault = guard.as_mut().ok_or("保险柜未打开")?;
 
             let mut imported_files: Vec<String> = Vec::new();
             let mut imported_folders: Vec<String> = Vec::new();
-            let mut errors: Vec<String> = Vec::new();
             let mut files_to_wipe: Vec<String> = Vec::new();
-            let mut dir_paths: Vec<String> = Vec::new();
-            let mut file_paths: Vec<String> = Vec::new();
-
-            // 2.4.1 新功能：拖入的 .lyt/.vault 是保险柜文件而非待加密文件 —— 分流处理，
-            // 由前端走「打开保险柜」流程，这里直接跳过（不导入、不报错）。
-            // 2.8.2（M8 补充）：magic 探测本身即文件打开，远程/设备路径先被守卫拦截。
-            let (vault_files, normal_paths): (Vec<String>, Vec<String>) =
-                paths.into_iter().partition(|p| {
-                    let path = Path::new(p);
-                    let ext = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("lyt") || s.eq_ignore_ascii_case("vault"))
-                        .unwrap_or(false);
-                    ext && !crate::single_instance::is_remote_or_device_path(p)
-                        && vault_core::is_vault_file(path)
-                });
-
-            for p in &normal_paths {
-                let path = Path::new(p);
-                if path.is_dir() {
-                    dir_paths.push(p.clone());
-                } else if path.is_file() {
-                    file_paths.push(p.clone());
-                } else {
-                    errors.push(format!("跳过 '{}': 不是有效文件或目录", p));
-                }
-            }
+            let mut skipped_conflicts = 0usize;
 
             // 3.3.0：使用带成功清单的报告式导入 —— 擦除源文件仅针对成功项
             if !file_paths.is_empty() {
-                match vault.import_files_batch_report(&file_paths, &dest_base, None, None) {
+                match vault.import_files_batch_report_with_policy(
+                    &file_paths,
+                    &dest_base,
+                    None,
+                    None,
+                    policy,
+                ) {
                     Ok(report) => {
-                        if report.fail == 0 {
-                            imported_files = file_paths;
-                        } else {
-                            imported_files = report.imported.clone();
+                        // 3.3.3（L-12 修复）：始终使用 report.imported 作为真实
+                        // 导入清单 —— 旧实现 `if report.fail == 0 { imported_files
+                        // = file_paths }` 在「全部因重名被 Skip（ok=0, fail=0）」
+                        // 时把全部源路径当成已导入，前端提示「导入完成：N 个文件」
+                        // 实际一个都没进柜。跳过数量由 skippedConflicts 单独反馈。
+                        imported_files = report.imported.clone();
+                        if report.fail > 0 {
                             errors.push(format!(
                                 "文件批量导入：成功 {} 个，失败 {} 个",
                                 report.ok, report.fail
@@ -1052,16 +1385,19 @@ pub async fn import_dropped_paths(
                                 errors.push(format!("  {}", e));
                             }
                         }
+                        skipped_conflicts += report.skipped_conflicts;
                         files_to_wipe.extend(report.imported);
                     }
                     Err(e) => errors.push(format!("文件批量导入失败: {}", e)),
                 }
             }
             for p in &dir_paths {
-                match vault.import_folder_report(Path::new(p), &dest_base, None) {
+                match vault.import_folder_report_with_policy(Path::new(p), &dest_base, None, policy)
+                {
                     Ok(report) => {
                         imported_folders.push(p.clone());
                         files_to_wipe.extend(report.imported_files);
+                        skipped_conflicts += report.skipped_conflicts;
                         if report.fail > 0 {
                             errors.push(format!("文件夹 '{}'：{} 个文件导入失败", p, report.fail));
                         }
@@ -1078,9 +1414,8 @@ pub async fn import_dropped_paths(
             (
                 imported_files,
                 imported_folders,
-                errors,
                 files_to_wipe,
-                vault_files,
+                skipped_conflicts,
             )
         };
 
@@ -1114,6 +1449,7 @@ pub async fn import_dropped_paths(
             "summary": summary,
             "files": imported_files,
             "folders": imported_folders,
+            "skippedConflicts": skipped_conflicts,
             "wiped": wiped,
             "wipeDirs": wipe_dirs,
             "wipeWarnings": wipe_warnings,
@@ -1252,6 +1588,359 @@ pub async fn extract_files(
     .await
 }
 
+/// 3.3.3：从列表直接拖拽文件 / 文件夹到系统资源管理器等目标。
+/// 把所选条目提取到独立私有临时目录后，调用 Windows 原生 OLE 拖放（CF_HDROP）。
+///
+/// 3.3.3（H-04 修复）：
+/// - **授权**：必须先经 `begin_drag_export` 的**原生**确认框（不经过 WebView）
+///   签发绑定本次拖出范围的短时令牌 —— 旧实现只凭 WebView 发来一组 vpaths
+///   就静默把保险柜明文解密落盘，脚本注入等价于免确认明文导出原语；
+/// - **清理**：全部收口到 RAII 清理守卫，错误分支同样走安全擦除（旧实现部分
+///   错误分支只 remove_dir_all、read_dir 失败甚至完全不清理，已解密明文残留
+///   可被取证恢复）；
+/// - **存活窗口**：放弃「固定 1.2 秒后擦除」—— 目标程序延迟读取/后台复制时
+///   明文会被半路覆写损坏。清理线程轮询「无外部句柄占用」后再擦除（上限 30s），
+///   并把在途目录登记进 PENDING_DRAG_ROOTS，启动 / 关柜 / 锁柜时统一清扫
+///   上次遗留（`sweep_drag_dirs`）。
+#[cfg(windows)]
+pub async fn start_extract_drag(
+    state: Arc<AppState>,
+    token: Option<String>,
+    vpaths: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    if vpaths.is_empty() || vpaths.len() > 256 {
+        return Err("拖出项目数量无效（最多 256 项）".into());
+    }
+    // 3.3.3（H-04）：消费式核验原生确认令牌，且与本次拖出范围逐条绑定
+    let token = token.ok_or("缺少拖出授权令牌（请先经原生确认框授权）")?;
+    verify_drag_export_token(&token, &vpaths)?;
+    if DRAG_ACTIVE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("上一次拖出尚未结束，请稍后再试".into());
+    }
+    struct ActiveGuard;
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            DRAG_ACTIVE.store(false, Ordering::SeqCst);
+        }
+    }
+    let _active = ActiveGuard;
+
+    use rand::RngCore;
+    let mut nonce = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let suffix: String = nonce.iter().map(|x| format!("{:02x}", x)).collect();
+    // 3.3.3（H-03 修复）：临时目录放在 %LOCALAPPDATA%\LynVault（用户私有 ACL
+    // 域）而非可被重定向的 %TEMP%，目录名 128 位随机；创建后检查属性拒绝
+    // 预置的目录重解析点。
+    let base = drag_base_dir()?;
+    std::fs::create_dir_all(&base).map_err(|e| format!("创建拖出基目录失败: {}", e))?;
+    let root = base.join(format!("drag-{}-{}", std::process::id(), suffix));
+    if root.exists() {
+        return Err("临时拖出目录已存在（随机名冲突概率极低，请重试）".into());
+    }
+    std::fs::create_dir(&root).map_err(|e| format!("创建临时拖出目录失败: {}", e))?;
+    if let Ok(meta) = std::fs::symlink_metadata(&root) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                let _ = std::fs::remove_dir(&root);
+                return Err("临时拖出目录被预置为链接/联接点，已拒绝".into());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = meta;
+    }
+
+    // 3.3.3（H-04）：RAII 清理守卫 —— 错误分支不再有「只删除不覆写」或
+    // 「完全不清理」；panic unwind 同样被覆盖。成功路径在拖出返回后把清理
+    // 责任移交后台线程（std::mem::forget 跳过 guard 的同步清理）。
+    struct DragCleanupGuard(PathBuf);
+    impl Drop for DragCleanupGuard {
+        fn drop(&mut self) {
+            secure_wipe_drag_dir(&self.0);
+            PENDING_DRAG_ROOTS
+                .lock()
+                .map(|mut g| g.retain(|p| p != &self.0))
+                .ok();
+        }
+    }
+    PENDING_DRAG_ROOTS
+        .lock()
+        .map(|mut g| g.push(root.clone()))
+        .ok();
+    let _cleanup = DragCleanupGuard(root.clone());
+
+    let extracted = {
+        let mut guard = lock_vault(&state)?;
+        let vault = guard.as_mut().ok_or("保险柜未打开")?;
+        vault
+            .extract_files_batch(&vpaths, &root, None, None)
+            .map_err(|e| e.to_string())
+    };
+    if let Err(e) = extracted {
+        return Err(e); // guard Drop 走安全擦除
+    }
+    let (ok, fail, errors) = extracted.unwrap();
+    if ok == 0 {
+        return Err("没有可拖出的文件（请检查所选项目）".into());
+    }
+    let top: Vec<PathBuf> = match std::fs::read_dir(&root) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+        Err(e) => {
+            // guard Drop 仍会安全擦除 —— 不再有「? 直接跳过清理」的分支
+            return Err(format!("读取临时拖出目录失败: {}", e));
+        }
+    };
+    if top.is_empty() {
+        return Err("没有可拖出的文件".into());
+    }
+
+    let status = crate::drag_out::run_drag_drop_sta(top);
+    // 3.3.3（H-04）：清理移交后台线程 —— 轮询等待目标程序读完（上限 30s）；
+    // 线程创建失败时同步清理兜底；无论如何 PENDING_DRAG_ROOTS 里的登记保证
+    // 关柜 / 锁柜 / 下次启动的清扫兜底。
+    let cleanup_root = root.clone();
+    let spawned = std::thread::Builder::new()
+        .name("lynvault-drag-cleanup".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            wait_drag_release(&cleanup_root, Duration::from_secs(30));
+            secure_wipe_drag_dir(&cleanup_root);
+            PENDING_DRAG_ROOTS
+                .lock()
+                .map(|mut g| g.retain(|p| p != &cleanup_root))
+                .ok();
+        });
+    if spawned.is_err() {
+        // 后台清理线程没起来：同步擦除（guard Drop 的重复擦除无副作用）
+        secure_wipe_drag_dir(&root);
+    }
+    // 取消 guard 的同步清理责任（后台线程已接管）
+    std::mem::forget(_cleanup);
+
+    match status {
+        Ok("dropped") => Ok(serde_json::json!({
+            "ok": ok, "fail": fail, "status": "dropped", "errors": errors
+        })),
+        Ok(_) => Ok(serde_json::json!({
+            "ok": 0, "fail": fail, "status": "cancelled", "errors": errors
+        })),
+        Err(e) => Err(e),
+    }
+}
+
+/// 3.3.3（H-03/H-04）：拖出临时目录基座 —— %LOCALAPPDATA%\LynVault（用户
+/// profile 私有 ACL），不可用时回退 %TEMP% 并记告警。
+#[cfg(windows)]
+fn drag_base_dir() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            log::warn!("LOCALAPPDATA 不可用，拖出临时目录回退到 %TEMP%（ACL 隔离减弱）");
+            std::env::temp_dir()
+        });
+    Ok(base.join("LynVault"))
+}
+
+/// 3.3.3（H-04）：在途拖出目录登记表 —— 清理线程异常时由启动/关柜/锁柜清扫兜底
+#[cfg(windows)]
+static PENDING_DRAG_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// 3.3.3（H-04）：启动 / 关柜 / 锁柜时清扫遗留的拖出临时目录（含上次进程
+/// 崩溃 / 关机遗留的明文）。单实例协议下并发实例的活跃拖出目录极少见，
+/// 误清的代价只是那次拖出目标读取失败。
+#[cfg(windows)]
+pub fn sweep_drag_dirs() {
+    let Ok(base) = drag_base_dir() else {
+        return;
+    };
+    let Ok(rd) = std::fs::read_dir(&base) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name_ok = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("drag-"))
+            .unwrap_or(false);
+        if !name_ok {
+            continue;
+        }
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() && !ft.is_symlink() {
+                secure_wipe_drag_dir(&p);
+            }
+        }
+    }
+    // 清理线程异常时的在途登记兜底
+    if let Ok(mut g) = PENDING_DRAG_ROOTS.lock() {
+        for p in g.drain(..) {
+            secure_wipe_drag_dir(&p);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn sweep_drag_dirs() {}
+
+/// 3.3.3（H-04）：拖出授权令牌表（绑定本次拖出范围，用后即焚）
+#[cfg(windows)]
+static DRAG_EXPORT_TOKENS: Mutex<Vec<(String, Vec<String>, Instant)>> = Mutex::new(Vec::new());
+
+/// 3.3.3（H-04）：首次拖出前的原生确认框（不经过 WebView），通过后签发
+/// 绑定本次拖出范围的短时令牌。会话内确认过一次后不再重复弹窗。
+#[cfg(windows)]
+pub async fn begin_drag_export(vpaths: Vec<String>) -> Result<String, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DRAG_EXPORT_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+    if vpaths.is_empty() || vpaths.len() > 256 {
+        return Err("拖出项目数量无效（最多 256 项）".into());
+    }
+    if !DRAG_EXPORT_CONFIRMED.load(Ordering::SeqCst) {
+        let ok = crate::platform::confirm_drag_export(vpaths.len());
+        if !ok {
+            return Err("已取消拖出".into());
+        }
+        DRAG_EXPORT_CONFIRMED.store(true, Ordering::SeqCst);
+    }
+    use rand::RngCore;
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    let token: String = b.iter().map(|x| format!("{:02x}", x)).collect();
+    let mut guard = DRAG_EXPORT_TOKENS
+        .lock()
+        .map_err(|_| "内部状态不可用".to_string())?;
+    guard.retain(|(_, _, issued)| issued.elapsed() < DIALOG_TOKEN_TTL);
+    if guard.len() >= 64 {
+        guard.remove(0);
+    }
+    guard.push((token.clone(), vpaths, Instant::now()));
+    Ok(token)
+}
+
+/// 3.3.3（H-04）：消费式核验拖出授权令牌（路径逐条一致）
+#[cfg(windows)]
+fn verify_drag_export_token(token: &str, vpaths: &[String]) -> Result<(), String> {
+    let mut guard = DRAG_EXPORT_TOKENS
+        .lock()
+        .map_err(|_| "内部状态不可用".to_string())?;
+    let pos = guard
+        .iter()
+        .position(|(t, _, _)| ct_eq_str(t, token))
+        .ok_or_else(|| "拖出授权令牌无效或已使用".to_string())?;
+    let (registered, issued) = {
+        let (_, p, i) = &guard[pos];
+        (p.clone(), *i)
+    };
+    if issued.elapsed() >= DIALOG_TOKEN_TTL {
+        guard.remove(pos);
+        return Err("拖出授权令牌无效或已使用".to_string());
+    }
+    if registered != vpaths {
+        return Err("拖出授权与所选项目不一致".to_string());
+    }
+    guard.remove(pos);
+    Ok(())
+}
+
+/// 3.3.3（H-04）：轮询等待拖出目录不再被其他进程占用（目标程序读完后再擦）。
+/// 以「独占共享模式打开成功」作为无外部句柄的判据；超时后无论如何清理。
+#[cfg(windows)]
+fn wait_drag_release(root: &Path, max_wait: Duration) {
+    fn all_closed(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let p = entry.path();
+            if ft.is_dir() && !ft.is_symlink() {
+                if !all_closed(&p) {
+                    return false;
+                }
+            } else if ft.is_file() {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_NONE: u32 = 0;
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_NONE)
+                    .open(&p)
+                {
+                    Ok(f) => drop(f),
+                    Err(_) => return false,
+                }
+            }
+        }
+        true
+    }
+    let start = Instant::now();
+    while start.elapsed() < max_wait {
+        if all_closed(root) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// 递归 DoD 7-pass 擦除拖出临时明文后删除目录。
+/// 3.3.3（H-03 修复）：不再手写裸遍历擦除器 ——
+/// - 目录遍历用 `DirEntry::file_type()`（**不跟随**符号链接 / NTFS junction），
+///   链接条目只摘除链接本身，永不进入重解析点目录；
+/// - 文件擦除复用 `wipe::dod_erase`（O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT
+///   打开 + 句柄级硬链接数校验 + 7-pass + 删除），与全库安全原语同一纪律。
+#[cfg(windows)]
+fn secure_wipe_drag_dir(root: &Path) {
+    fn walk(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            // entry.file_type() 不跟随链接：symlink/junction 的 file_type 是
+            // symlink，即便其指向目录也不会被 walk 进入
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let p = entry.path();
+            if ft.is_symlink() {
+                // 只摘除链接本身（unlink 不影响链接目标）
+                let _ = std::fs::remove_file(&p);
+            } else if ft.is_dir() {
+                walk(&p);
+                let _ = std::fs::remove_dir(&p);
+            } else if ft.is_file() {
+                if let Err(e) = vault_core::wipe::dod_erase(&p, None) {
+                    log::warn!("拖出临时明文擦除失败: {}", e);
+                }
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    walk(root);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(not(windows))]
+pub async fn start_extract_drag(
+    _state: Arc<AppState>,
+    _token: Option<String>,
+    _vpaths: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    Err("当前平台不支持原生拖出，请使用「提取」按钮".into())
+}
 // ───────────────── 文件/文件夹删除 ─────────────────
 
 /// 2.4.1：vault-core 的批量删除现在同时展开文件夹并返回 (文件数, 文件夹数)，
@@ -1400,29 +2089,51 @@ pub async fn defragment_vault(state: Arc<AppState>) -> Result<String, String> {
     .await
 }
 
-pub async fn destroy_vault(state: Arc<AppState>) -> Result<(), String> {
-    let result = run_blocking(&state, "destroy_vault", move |state| {
-        let mut guard = lock_vault(state)?;
-        let vault = guard.as_mut().ok_or("保险柜未打开")?;
-        // 2.7.1 修复（关键回归）：销毁改为全程使用会话句柄（Vault::destroy），
-        // 不再按路径二次打开 —— 2.6.1 起会话句柄以 FILE_SHARE_READ 独占共享模式
-        // 打开，旧实现按「读+写」重新打开同一文件必然被系统拒绝
-        // （ERROR_SHARING_VIOLATION / os error 32），销毁在 Windows 上从未成功过。
-        // 符号链接 / 重解析点的拒绝已前移到会话打开阶段（vault-core open_vault_rw），
-        // 句柄锚定的 TOCTOU 防护不再削弱。
-        vault.destroy().map_err(|e| e.to_string())?;
-        // 2.8.1：清空会话槽位 —— 旧实现残留 Some（is_open=false 的空壳），
-        // 后续命令报「保险柜未打开」的内部态而非干净的用户语义
-        *guard = None;
-        clear_session_file_key_response();
-        // 3.0.1（F16）：销毁同样是会话结束点 —— 媒体令牌一并作废
-        clear_media_tokens();
-        Ok(())
-    })
-    .await;
-    // 2.8.0：销毁后会话不存在 → 停止剪贴板保护
+/// 3.3.3（M-17 / M-23）：会话结束点的全局收尾 —— 剪贴板守护、文件密钥响应、
+/// 媒体令牌、内容搜索代次统一收口，消除关柜 / 锁柜 / 销毁 / GUI 各调用点漏项
+///（旧实现 GUI 销毁一个都没调、主界面销毁只调了一半）。
+pub(crate) fn cleanup_session_extras() {
     crate::clipboard_guard::stop();
-    result
+    clear_session_file_key_response();
+    clear_media_tokens();
+    // 3.3.0：取消进行中的内容搜索
+    CONTENT_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub async fn destroy_vault(state: Arc<AppState>) -> Result<(), String> {
+    run_blocking(&state, "destroy_vault", move |state| {
+        let outcome = (|| -> Result<(), String> {
+            let mut guard = lock_vault(state)?;
+            let (r, residual): (Result<(), String>, Option<String>) = match guard.as_mut() {
+                Some(vault) => {
+                    // 2.7.1 修复（关键回归）：销毁改为全程使用会话句柄（Vault::destroy），
+                    // 不再按路径二次打开 —— 2.6.1 起会话句柄以 FILE_SHARE_READ 独占
+                    // 共享模式打开，旧实现按「读+写」重新打开同一文件必然被系统拒绝
+                    // （ERROR_SHARING_VIOLATION / os error 32）。
+                    let r = vault.destroy().map_err(|e| e.to_string());
+                    let residual = if r.is_err() {
+                        vault.get_path().map(|p| p.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    (r, residual)
+                }
+                None => return Err("保险柜未打开".into()),
+            };
+            // 3.3.3（M-17 修复）：Vault::destroy 一旦进入会话字段清理阶段，无论
+            // 底层擦除返回 Ok 还是 Err 都必须清空会话槽位 —— 旧实现失败时
+            // `*guard` 残留 Some（内部 is_open=false 的空壳），vault_open() 与
+            // 实际状态分裂。擦除失败时向用户明确告知手动清理残留路径。
+            *guard = None;
+            cleanup_session_extras();
+            r.map_err(|e| match residual {
+                Some(p) => format!("{}（请手动删除残留文件：{}）", e, p),
+                None => e,
+            })
+        })();
+        outcome
+    })
+    .await
 }
 
 // ───────────────── 文件信息与预览 ─────────────────
@@ -1483,9 +2194,11 @@ pub async fn load_file_content(state: Arc<AppState>, vpath: String) -> Result<St
         }
         let data = vault.load_file_data(&vpath).map_err(|e| e.to_string())?;
         // 3.1.1（LV-05）：64 MiB 是压缩输入上限，不是像素上限。
-        // 在图片进入 WebView 解码器之前先执行共享尺寸/分配预算。
+        // 3.3.3（M-19 修复）：预检只读头部尺寸（旧实现完整解码一遍只为验证，
+        // 然后把原图交给 WebView 让浏览器内核第二次解码同一张图，双倍浪费
+        // 解码 CPU 与瞬时内存）。
         if crate::image_safety::is_image_path(&vpath) {
-            if let Err(e) = crate::image_safety::validate(&data) {
+            if let Err(e) = crate::image_safety::validate_header(&data) {
                 vault_core::wipe::secure_wipe_vec(data);
                 return Err(e);
             }
@@ -1510,7 +2223,7 @@ pub async fn preview_office_file(
             // 尝试，与开柜口令的限速不对称。无口令（OFFICE_ENCRYPTED 哨兵探测）
             // 不消耗冷却。
             if password.is_some() {
-                state.check_auth_cooldown()?;
+                state.check_auth_cooldown("office")?;
             }
             let mut guard = lock_vault(state)?;
             let vault = guard.as_mut().ok_or("保险柜未打开")?;
@@ -1519,7 +2232,9 @@ pub async fn preview_office_file(
             // Office 路径却允许整读 256 MiB 再做解压解析，恶意/超大文件可瞬间
             // 占用数百 MB 内存。现与预览路径统一 64 MiB 上限。
             let size = {
-                let index = vault.load_index().map_err(|e| e.to_string())?;
+                // 3.3.3（L-21）：只读借用缓存索引（旧实现 load_index 深拷贝整个
+                // 索引只为读一条元数据）
+                let index = vault.index_ref().map_err(|e| e.to_string())?;
                 index
                     .files
                     .get(&vpath)
@@ -1537,6 +2252,10 @@ pub async fn preview_office_file(
             // 2.7.0：password 为 Some 时解密 Agile Encryption 加密文档（纯内存）；
             // 为 None 且文档已加密时返回 OFFICE_ENCRYPTED 哨兵，由前端弹出口令输入
             let r = vault_core::office::extract_office_text(&data, &filename, password.as_deref());
+            // 3.3.3（M-01）：带口令的解密失败（口令错误）才记录 office 冷却
+            if password.is_some() && r.is_err() {
+                state.record_auth_failure("office");
+            }
             vault_core::wipe::secure_wipe_vec(data);
             r
         })();
@@ -1551,7 +2270,8 @@ pub async fn preview_office_file(
 /// 2.5.1 新增：把编辑后的文件内容（base64）写回保险柜内同名 vpath。
 /// 供 txt 预览的「直接编辑保存」使用 —— 全程不解密到磁盘：
 /// 新内容加密追加到保险柜末尾 → 更新索引（先落盘）→ DoD 7-pass 覆写旧密文。
-/// 编辑上限与预览一致（64 MiB）。
+/// 3.3.3（L-26 修正）：编辑上限是 4 MiB（与 GUI/文本编辑一致）；64 MiB 只
+/// 是只读预览上限。
 pub async fn update_file_content(
     state: Arc<AppState>,
     vpath: String,
@@ -1806,7 +2526,7 @@ pub async fn change_password(
         let result: Result<(), String> = (|| {
             // 3.0.0（L-11 审计修复）：与 open_vault 同款认证冷却 —— 当前密码验证
             // 不再无限制速（口令复用场景的在线猜测面收敛）
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             let key_data = load_key_file(&key_file_path)?;
             let changed: Result<(), String> = (|| {
                 let mut guard = lock_vault(state)?;
@@ -1842,23 +2562,33 @@ pub async fn change_password(
 // 其他所有分区的头部条目被随机覆写 —— 数据永久不可达，无找回手段。
 
 /// 3.0.0：把当前分区标记为胁迫分区（要求当前分区密码验证）。
+/// 3.3.3（M-11 修复）：目标分区启用**自己的**文件密钥二因子时，其 wrapped_key
+/// 用目标分区盐派生的混合 KEK 加密 —— 当前会话的响应（按当前分区盐派生）
+/// 解不开。现在：目标 == 当前活跃分区时复用会话响应；否则要求显式提供目标
+/// 分区的文件密钥（经对话框令牌核验，响应在后端按目标分区盐现场派生）。
 pub async fn set_duress_mark(
     state: Arc<AppState>,
     target_alias: String,
     mut target_password: String,
     key_file_path: Option<String>,
+    target_file_key_path: Option<String>,
+    target_file_key_token: Option<String>,
 ) -> Result<(), String> {
     run_blocking(&state, "set_duress_mark", move |state| {
         let result: Result<(), String> = (|| {
             // 3.0.0（L-11 审计修复）：与 open_vault 同款认证冷却 —— 当前密码验证
             // 不再无限制速（口令复用场景的在线猜测面收敛）
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             let key_data = load_key_file(&key_file_path)?;
             let marked: Result<(), String> = (|| {
                 let mut guard = lock_vault(state)?;
                 let vault = guard.as_mut().ok_or("保险柜未打开")?;
-                // 3.2.0：二因子分区的验证响应由后端复用会话内文件密钥
-                let fk = session_file_key_response(vault)?;
+                let fk = duress_target_file_key_response(
+                    vault,
+                    &target_alias,
+                    target_file_key_path.as_deref(),
+                    target_file_key_token.as_deref(),
+                )?;
                 // UX 重构：在当前会话中直接标记目标分区（含当前分区——
                 // 用户打开它放好诱饵文件后原地标记是自然流程）
                 vault
@@ -1882,23 +2612,30 @@ pub async fn set_duress_mark(
 }
 
 /// 3.0.0：解除当前分区的胁迫标记（要求当前分区密码验证）。
+/// 3.3.3（M-11 修复）：目标分区文件密钥支持（同 set_duress_mark）。
 pub async fn clear_duress_mark(
     state: Arc<AppState>,
     target_alias: String,
     mut target_password: String,
     key_file_path: Option<String>,
+    target_file_key_path: Option<String>,
+    target_file_key_token: Option<String>,
 ) -> Result<(), String> {
     run_blocking(&state, "clear_duress_mark", move |state| {
         let result: Result<(), String> = (|| {
             // 3.0.0（L-11 审计修复）：与 open_vault 同款认证冷却 —— 当前密码验证
             // 不再无限制速（口令复用场景的在线猜测面收敛）
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             let key_data = load_key_file(&key_file_path)?;
             let cleared: Result<(), String> = (|| {
                 let mut guard = lock_vault(state)?;
                 let vault = guard.as_mut().ok_or("保险柜未打开")?;
-                // 3.2.0：二因子分区的验证响应由后端复用会话内文件密钥
-                let fk = session_file_key_response(vault)?;
+                let fk = duress_target_file_key_response(
+                    vault,
+                    &target_alias,
+                    target_file_key_path.as_deref(),
+                    target_file_key_token.as_deref(),
+                )?;
                 vault
                     .clear_duress_mark_on(
                         &target_alias,
@@ -1917,6 +2654,37 @@ pub async fn clear_duress_mark(
         result
     })
     .await
+}
+
+/// 3.3.3（M-11 修复）：跨分区胁迫操作的文件密钥响应选择 ——
+/// - 目标 == 当前活跃分区：复用会话内响应（与旧行为一致）；
+/// - 目标 != 活跃分区且显式提供 target_file_key_path：经对话框令牌核验后，
+///   用**目标分区**的挑战盐现场派生响应；
+/// - 否则返回 None（目标分区未启用 2FA 时普通 KEK 兜底即可解开）。
+fn duress_target_file_key_response(
+    vault: &mut Vault,
+    target_alias: &str,
+    target_file_key_path: Option<&str>,
+    target_file_key_token: Option<&str>,
+) -> Result<Option<Zeroizing<[u8; 20]>>, String> {
+    let active = vault
+        .get_active_partition()
+        .map(|p| p.alias.clone())
+        .unwrap_or_default();
+    if target_alias == active {
+        return session_file_key_response(vault);
+    }
+    match target_file_key_path {
+        Some(p) => {
+            let token = target_file_key_token.ok_or("缺少目标分区文件密钥对话框令牌")?;
+            verify_dialog_paths(token, std::slice::from_ref(&p.to_string()))?;
+            let salt = vault
+                .file_key_challenge_salt_for(target_alias)
+                .map_err(|e| e.to_string())?;
+            Ok(Some(compute_file_key_response(p, &salt)?))
+        }
+        None => Ok(None),
+    }
 }
 
 /// 3.0.0：胁迫状态查询（当前分区是否带标记 + 分区总数；不触碰标记本身）。
@@ -1950,7 +2718,7 @@ pub async fn duress_rehearsal(
     run_blocking(&state, "duress_rehearsal", move |state| {
         let result: Result<serde_json::Value, String> = (|| {
             // 3.0.0（L-11）：同款认证冷却（演练会真实验证胁迫密码）
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             let key_data = load_key_file(&key_file_path)?;
             let rehearsal: Result<serde_json::Value, String> = (|| {
                 let mut guard = lock_vault(state)?;
@@ -1985,7 +2753,7 @@ pub async fn duress_scrub_partitions(
 ) -> Result<serde_json::Value, String> {
     run_blocking(&state, "duress_scrub_partitions", move |state| {
         let result: Result<serde_json::Value, String> = (|| {
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             let key_data = load_key_file(&key_file_path)?;
             let scrubbed: Result<serde_json::Value, String> = (|| {
                 let mut guard = lock_vault(state)?;
@@ -2032,7 +2800,7 @@ pub async fn enable_file_key_2fa(
 ) -> Result<(), String> {
     run_blocking(&state, "enable_file_key_2fa", move |state| {
         let result: Result<(), String> = (|| {
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             let fk_path = file_key_path.ok_or("请先选择文件密钥")?;
             let fk_token = file_key_token.ok_or("缺少文件密钥对话框令牌")?;
             verify_dialog_paths(&fk_token, std::slice::from_ref(&fk_path))?;
@@ -2068,7 +2836,7 @@ pub async fn disable_file_key_2fa(
 ) -> Result<(), String> {
     run_blocking(&state, "disable_file_key_2fa", move |state| {
         let result: Result<(), String> = (|| {
-            state.check_auth_cooldown()?;
+            state.check_auth_cooldown("vault")?;
             let key_data = load_key_file(&key_file_path)?;
             let disabled: Result<(), String> = (|| {
                 let mut guard = lock_vault(state)?;
@@ -2382,58 +3150,85 @@ pub async fn save_settings(
     state: Arc<AppState>,
     settings: serde_json::Value,
     mut confirm_password: Option<String>,
+    key_file_path: Option<String>,
 ) -> Result<(), String> {
     run_blocking(&state, "save_settings", move |state| {
         // 3.1.1（LV-01/LV-07）：统一认证冷却，且口令在全部出口零化。
+        // 3.3.3（M-05 修复）：传统 KDF 密钥文件分区需要把 key_file_data 传给
+        // verify_current_password（旧实现硬编码 None，密码正确也永远报错）。
         let result: Result<(), String> = (|| {
             let s: crate::settings::Settings =
                 serde_json::from_value(settings).map_err(|e| format!("设置格式无效: {}", e))?;
             let s = s.sanitized();
-            // 3.0.1（#8 修复）：降级判定与口令确认（仅当保险柜打开时）
-            let degradation = {
-                let guard = lock_vault(state)?;
-                match guard.as_ref() {
-                    Some(vault) => {
-                        let current = crate::settings::load_effective();
-                        let lowered_screenshot = current.anti_screenshot && !s.anti_screenshot;
-                        let disabled_autolock =
-                            current.autolock_minutes > 0 && s.autolock_minutes == 0;
-                        vault.is_open() && (lowered_screenshot || disabled_autolock)
+            let key_data = load_key_file(&key_file_path);
+            let outcome = (|| {
+                let kd: Option<&[u8]> = match &key_data {
+                    Ok(Some(v)) => Some(v.as_slice()),
+                    Ok(None) => None,
+                    Err(e) => return Err(e.clone()),
+                };
+                // 3.0.1（#8 修复）：降级判定与口令确认（仅当保险柜打开时）
+                // 3.3.3（M-04 修复）：开启「导入后擦除源文件」是不可逆数据破坏
+                // 触发开关，敏感级别不低于关闭防截屏/禁用自动锁 —— 同样纳入
+                // 降级判定，要求当前分区密码确认。
+                let degradation = {
+                    let guard = lock_vault(state)?;
+                    match guard.as_ref() {
+                        Some(vault) => {
+                            let current = crate::settings::load_effective();
+                            let lowered_screenshot =
+                                current.anti_screenshot && !s.anti_screenshot;
+                            let disabled_autolock =
+                                current.autolock_minutes > 0 && s.autolock_minutes == 0;
+                            let enabled_wipe = !current.wipe_source_after_import
+                                && s.wipe_source_after_import;
+                            vault.is_open()
+                                && (lowered_screenshot || disabled_autolock || enabled_wipe)
+                        }
+                        None => false,
                     }
-                    None => false,
+                };
+                if degradation {
+                    state.check_auth_cooldown("vault")?;
+                    let pwd = confirm_password
+                        .as_deref()
+                        .filter(|p| !p.is_empty())
+                        .ok_or("降低安全设置（关闭防截屏 / 禁用自动锁 / 开启导入后擦除源文件）需要输入当前分区密码确认")?;
+                    let mut guard = lock_vault(state)?;
+                    let vault = guard.as_mut().ok_or("保险柜未打开")?;
+                    let fk = session_file_key_response(vault)?;
+                    if vault
+                        .verify_current_password(pwd, kd, fk.as_deref())
+                        .is_err()
+                    {
+                        // 3.3.3（M-01）：真正的口令验证失败才记录冷却
+                        state.record_auth_failure("vault");
+                        return Err("当前分区密码不正确，安全设置未更改".to_string());
+                    }
                 }
-            };
-            if degradation {
-                state.check_auth_cooldown()?;
-                let pwd = confirm_password
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .ok_or("降低安全设置（关闭防截屏 / 禁用自动锁）需要输入当前分区密码确认")?;
-                let mut guard = lock_vault(state)?;
-                let vault = guard.as_mut().ok_or("保险柜未打开")?;
-                let fk = session_file_key_response(vault)?;
-                vault
-                    .verify_current_password(pwd, None, fk.as_deref())
-                    .map_err(|_| "当前分区密码不正确，安全设置未更改".to_string())?;
-            }
-            // 3.3.1 修复：先应用并复核防截屏实际状态，再持久化设置。
-            // 旧实现先保存后应用，关闭防截屏时若 WDA_NONE 未真正生效，
-            // 配置已写成 false 而窗口仍被排除在截屏之外，用户反复切换无效。
-            #[cfg(windows)]
-            if !crate::platform::apply_anti_screenshot(s.anti_screenshot) {
-                return Err(if s.anti_screenshot {
-                    "防截屏保护开启失败（系统不支持或窗口句柄异常），设置未保存"
-                } else {
-                    "关闭防截屏失败：窗口仍受截屏保护，设置未保存（可重试或重启程序）"
+                // 3.3.1 修复：先应用并复核防截屏实际状态，再持久化设置。
+                // 旧实现先保存后应用，关闭防截屏时若 WDA_NONE 未真正生效，
+                // 配置已写成 false 而窗口仍被排除在截屏之外，用户反复切换无效。
+                #[cfg(windows)]
+                if !crate::platform::apply_anti_screenshot(s.anti_screenshot) {
+                    return Err(if s.anti_screenshot {
+                        "防截屏保护开启失败（系统不支持或窗口句柄异常），设置未保存"
+                    } else {
+                        "关闭防截屏失败：窗口仍受截屏保护，设置未保存（可重试或重启程序）"
+                    }
+                    .into());
                 }
-                .into());
+                match crate::settings::active_config_path() {
+                    Some(path) => crate::settings::save_at(&path, &s)?,
+                    // 3.2.1：未启用持久化也允许直接调整设置，只存进程内、不写盘
+                    None => crate::settings::set_session_settings(s.clone()),
+                }
+                Ok(())
+            })();
+            if let Ok(Some(kd)) = key_data {
+                vault_core::wipe::secure_wipe_vec(kd);
             }
-            match crate::settings::active_config_path() {
-                Some(path) => crate::settings::save_at(&path, &s)?,
-                // 3.2.1：未启用持久化也允许直接调整设置，只存进程内、不写盘
-                None => crate::settings::set_session_settings(s.clone()),
-            }
-            Ok(())
+            outcome
         })();
         if let Some(ref mut pwd) = confirm_password {
             pwd.as_mut_str().zeroize();
@@ -2454,14 +3249,12 @@ pub fn system_lock_vault(state: &Arc<AppState>) -> Result<(), String> {
             v.close();
         }
         *guard = None;
-        clear_session_file_key_response();
-        // 3.0.1（F16）：锁定同样是会话结束点 —— 媒体令牌一并作废
-        clear_media_tokens();
+        // 3.3.3（M-17）：统一会话收尾（含媒体令牌作废与内容搜索取消）
+        cleanup_session_extras();
         Ok(())
     })?;
-    crate::clipboard_guard::stop();
-    // 3.3.0：取消进行中的内容搜索
-    CONTENT_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // 3.3.3（H-04）：锁柜时清扫遗留的拖出临时明文目录
+    sweep_drag_dirs();
     let _ = crate::bridge::emit("vault-locked", ());
     Ok(())
 }
@@ -2650,7 +3443,36 @@ pub async fn extract_all_files(
         if !dest_root.starts_with(&dest_parent_abs) {
             return Err("目标路径非法".into());
         }
+        // 3.3.3（M-12 修复）：拒绝把已存在的链接 / 目录联接点当作导出根 ——
+        // 攻击者可预置 `<safe_stem>` junction 指向启动目录/系统目录，
+        // `starts_with` 纯词法检查发现不了，canonicalize 会跟着解析过去
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if let Ok(m) = std::fs::symlink_metadata(&dest_root) {
+                if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err("导出目标子目录是链接/联接点，已拒绝提取".into());
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        if let Ok(m) = std::fs::symlink_metadata(&dest_root) {
+            if m.file_type().is_symlink() {
+                return Err("导出目标子目录是符号链接，已拒绝提取".into());
+            }
+        }
         std::fs::create_dir_all(&dest_root).map_err(|e| e.to_string())?;
+        // 3.3.3（M-12 修复）：创建并对 canonicalize 后的 dest_root 再做一次
+        // 保护目录复核 + 父目录归属复核 —— 拒绝「预置 junction 解析到受保护
+        // 目标」的绕过（对照 extract_files 对最终 dest_folder 的同款检查）。
+        let dest_root_canon =
+            std::fs::canonicalize(&dest_root).map_err(|_| "导出目录无法访问".to_string())?;
+        reject_protected_dest(&dest_root_canon)?;
+        if !dest_root_canon.starts_with(&dest_parent_abs) {
+            return Err("目标路径非法（导出根解析后越界）".into());
+        }
+        let dest_root = dest_root_canon;
 
         // 委托给 vault-core：单次 load_index，避免 O(n²) 重复加载
         // 2.4.1（P0-5）：overwrite=true —— 前端已通过 check_extract_all_dest 预检
@@ -2718,8 +3540,15 @@ mod tests {
     #[test]
     fn auth_cooldown_rejects_immediate_retry() {
         let state = AppState::new();
-        assert!(state.check_auth_cooldown().is_ok());
-        assert!(state.check_auth_cooldown().is_err());
+        // 3.3.3（M-01 修复）：冷却只由**真正的口令认证失败**触发 —— 调用本身
+        // （哪怕成功）不再刷新计时；不同用途独立计数
+        assert!(state.check_auth_cooldown("vault").is_ok());
+        state.record_auth_failure("vault");
+        assert!(state.check_auth_cooldown("vault").is_err());
+        assert!(
+            state.check_auth_cooldown("office").is_ok(),
+            "不同用途不互相误伤"
+        );
     }
 
     #[test]

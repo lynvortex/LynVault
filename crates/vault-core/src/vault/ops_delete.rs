@@ -190,7 +190,6 @@ impl Vault {
 
         // 1. 分类：直接文件 → 集合；文件夹 → 前缀（含自身匹配）
         let mut direct_files: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut folder_prefixes: Vec<String> = Vec::new();
         let mut folder_self: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // 归一化结果统一落到这里（String），随后的分类只借用
         let mut normalized: Vec<String> = Vec::with_capacity(vpaths.len());
@@ -206,30 +205,44 @@ impl Vault {
             if index.files.contains_key(vp_norm.as_str()) {
                 direct_files.insert(vp_norm.as_str());
             } else if index.folders.contains_key(vp_norm.as_str()) {
-                folder_prefixes.push(format!("{}/", vp_norm));
                 folder_self.insert(vp_norm.as_str());
             }
             // 既不是文件也不是文件夹的 vpath 静默跳过（防御性）
         }
-        if direct_files.is_empty() && folder_prefixes.is_empty() {
+        if direct_files.is_empty() && folder_self.is_empty() {
             return Ok((0, 0, None));
         }
 
-        // 2. 单遍扫描索引：命中「直接文件」或「任一文件夹前缀」即收集
+        // 2. 单遍扫描索引：命中「直接文件」或「任一选中文件夹祖先」即收集
         //    R6：HashSet 去重，防嵌套选中（/a + /a/b）重复收集
+        //    3.3.3（M-21 优化）：旧实现对每个键扫描全部 folder_prefixes
+        //    （O(n×m) 字符串比较）—— 改为对每个键做 O(depth) 的祖先路径
+        //    HashSet 查询，与选中文件夹数量解耦。
+        let selected_folders: &std::collections::HashSet<&str> = &folder_self;
+        let hit_by_ancestor = |k: &str| -> bool {
+            let mut cur = k;
+            while let Some(pos) = cur.rfind('/') {
+                cur = &cur[..pos];
+                if cur.is_empty() {
+                    break; // 已到根 "/"
+                }
+                if selected_folders.contains(cur) {
+                    return true;
+                }
+            }
+            false
+        };
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut to_wipe: Vec<(String, u64, u64)> = Vec::new();
         for (k, m) in &index.files {
-            let hit = direct_files.contains(k.as_str())
-                || folder_prefixes.iter().any(|p| k.starts_with(p.as_str()));
+            let hit = direct_files.contains(k.as_str()) || hit_by_ancestor(k);
             if hit && seen.insert(k.clone()) {
                 to_wipe.push((k.clone(), m.offset, m.length));
             }
         }
         let mut folders_to_delete: Vec<String> = Vec::new();
         for d in index.folders.keys() {
-            let hit = folder_self.contains(d.as_str())
-                || folder_prefixes.iter().any(|p| d.starts_with(p.as_str()));
+            let hit = folder_self.contains(d.as_str()) || hit_by_ancestor(d);
             if hit && seen.insert(d.clone()) {
                 folders_to_delete.push(d.clone());
             }

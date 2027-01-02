@@ -48,14 +48,42 @@ pub(crate) fn response_from_digest(digest: &[u8; 32], salt: &[u8; 32]) -> Zeroiz
     out
 }
 
+/// 3.3.3（L-15）：不跟随链接的文件打开（Unix O_NOFOLLOW / Windows
+/// FILE_FLAG_OPEN_REPARSE_POINT），与项目既有句柄级防护同一纪律。
+fn open_nofollow(path: &str) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts.open(path)
+}
+
 /// 流式读取本地普通文件并计算 SHA-256 摘要，敏感缓冲用后零化。
+/// 3.3.3（L-15 修复）：符号链接拒绝检查改为**路径级** symlink_metadata +
+/// 打开时不跟随链接 —— 旧实现 `File::open`（跟随链接）后再查句柄元数据的
+/// `is_symlink()`，句柄指向的是链接目标，检查恒为 false、永不触发。
 fn sha256_file(path: &str) -> Result<Zeroizing<[u8; 32]>, String> {
-    let mut f = std::fs::File::open(path).map_err(|e| format!("无法读取文件密钥：{}", e))?;
+    // 路径级检查：symlink_metadata 不跟随链接
+    let path_meta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("无法读取文件密钥：{}", e))?;
+    if !path_meta.is_file() || path_meta.file_type().is_symlink() {
+        return Err("文件密钥必须是本地普通文件（不可为目录或符号链接）".into());
+    }
+    let mut f = open_nofollow(path).map_err(|e| format!("无法读取文件密钥：{}", e))?;
     let meta = f
         .metadata()
         .map_err(|e| format!("无法读取文件密钥属性：{}", e))?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return Err("文件密钥必须是本地普通文件（不可为目录或符号链接）".into());
+    if !meta.is_file() {
+        return Err("文件密钥必须是本地普通文件".into());
     }
     if meta.len() > MAX_FILE_KEY_SIZE {
         return Err(format!("文件密钥过大（{} 字节），上限 64 MB", meta.len()));

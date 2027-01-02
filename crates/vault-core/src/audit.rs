@@ -60,7 +60,10 @@ pub struct AuditEntry {
 }
 
 pub struct AuditLog {
-    auth_key: [u8; 32],
+    /// 3.3.3（L-02 修复）：HMAC 认证密钥用 Zeroizing 管理 —— 旧实现是裸
+    /// [u8; 32]，Drop / rekey 覆盖时都未擦除（会话结束、clear_secrets 后
+    /// 密钥原样留在堆内存；持有者可伪造自洽的审计 HMAC 链）。
+    auth_key: zeroize::Zeroizing<[u8; 32]>,
     // 使用 VecDeque 替代 Vec，避免超过上限时的 O(n) 整体前移
     entries: VecDeque<AuditEntry>,
     chain: [u8; 32],
@@ -73,7 +76,7 @@ pub struct AuditLog {
 impl AuditLog {
     pub fn new(auth_key: [u8; 32]) -> Self {
         Self {
-            auth_key,
+            auth_key: zeroize::Zeroizing::new(auth_key),
             entries: VecDeque::new(),
             chain: [0u8; 32],
             truncated: false,
@@ -103,7 +106,7 @@ impl AuditLog {
             &self.chain
         };
 
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.auth_key)
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.auth_key.as_slice())
             .expect("HMAC-SHA256 接受任意长度密钥，构造不可失败");
         mac.update(prev);
         mac.update(&now.to_le_bytes());
@@ -149,11 +152,12 @@ impl AuditLog {
             }
             chain.copy_from_slice(&entry_hmac);
         }
-        // 重建阶段（新密钥）
-        self.auth_key = new_key;
+        // 重建阶段（新密钥）—— 3.3.3（L-02）：旧密钥先零化再覆盖
+        //（Zeroizing<[u8;32]> 的 Drop 自动擦除被替换的旧值）
+        self.auth_key = zeroize::Zeroizing::new(new_key);
         let mut new_chain = [0u8; 32];
         for entry in self.entries.iter_mut() {
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.auth_key)
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.auth_key.as_slice())
                 .expect("HMAC-SHA256 接受任意长度密钥，构造不可失败");
             mac.update(&new_chain);
             mac.update(&entry.ts.to_le_bytes());
@@ -179,7 +183,7 @@ impl AuditLog {
         let mut processed = 0usize;
         for entry in &entries {
             processed += 1;
-            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&log.auth_key)
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(log.auth_key.as_slice())
                 .expect("HMAC-SHA256 接受任意长度密钥，构造不可失败");
             mac.update(&chain);
             mac.update(&entry.ts.to_le_bytes());

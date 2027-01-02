@@ -246,6 +246,8 @@ button.danger:hover:not(:disabled) { background: #fff0f3; color: #ad2945; }
     padding: 7px 10px;
     border-radius: 8px;
     cursor: pointer;
+    user-select: none;
+    -webkit-user-drag: none;
     transition: background 130ms ease, transform 130ms ease;
 }
 .file-item:hover { background: var(--tint-hover); }

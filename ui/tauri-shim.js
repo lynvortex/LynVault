@@ -1,4 +1,4 @@
-// LynVault 3.3.2 — wry + tao 兼容层（在 app.js 之前加载）
+// LynVault 3.3.3 — wry + tao 兼容层（在 app.js 之前加载）
 //
 // 仅提供 app.js 实际使用的 window.__TAURI__ 子集：
 //   __TAURI__.core.invoke
@@ -16,10 +16,26 @@
     const pending = new Map();
     let nextId = 1;
 
-    function invoke(cmd, args) {
+    // 3.3.3（M-16 修复）：invoke 默认超时 —— 旧实现 pending Map 无任何超时
+    // 机制，后端丢弃请求（载荷超限 / JSON 解析失败 / 线程创建失败）时
+    // Promise 永久悬挂、界面一直转圈。普通命令 60s；超时后从 pending 删除
+    // 条目并 reject。长任务（导入 / 体检 / 整理 / 拖出）可传 opt.longTask
+    // 禁用死超时（自身有进度事件兜底）。
+    const DEFAULT_INVOKE_TIMEOUT_MS = 60000;
+
+    function invoke(cmd, args, opt) {
         return new Promise(function (resolve, reject) {
             const id = nextId++;
-            pending.set(id, { resolve: resolve, reject: reject });
+            const longTask = !!(opt && opt.longTask);
+            const entry = { resolve: resolve, reject: reject };
+            if (!longTask) {
+                entry.timer = setTimeout(function () {
+                    if (pending.delete(id)) {
+                        reject('请求超时（' + String(cmd) + '）：后端未在时限内回执');
+                    }
+                }, DEFAULT_INVOKE_TIMEOUT_MS);
+            }
+            pending.set(id, entry);
             try {
                 if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
                     throw new Error('WebView IPC 不可用');
@@ -30,6 +46,7 @@
                     args: args === undefined ? {} : args,
                 }));
             } catch (e) {
+                if (entry.timer) clearTimeout(entry.timer);
                 pending.delete(id);
                 reject(String(e && e.message ? e.message : e));
             }
@@ -59,6 +76,7 @@
             const p = pending.get(id);
             if (!p) return;
             pending.delete(id);
+            if (p.timer) clearTimeout(p.timer);
             if (ok) p.resolve(data);
             else p.reject(data);
         },

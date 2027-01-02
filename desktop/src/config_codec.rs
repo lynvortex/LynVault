@@ -53,11 +53,13 @@ pub enum Mode {
     Hmac,
 }
 
-/// 解码结果 —— 区分「容器解封成功」与「旧版明文」（迁移入口）
+/// 解码结果 —— 区分「容器解封成功」与「旧版明文」（3.3.3 H-01：所有调用方
+/// 必须拒绝采用旧版明文，本字段仅供测试断言比对原始字节）
 pub enum Decoded {
     /// 容器解封成功，payload 为原始 JSON 字节
     Container(Vec<u8>),
-    /// 不带 LYCFG 魔数：旧版明文（或用户手放的其他文件），由调用方解析并迁移
+    /// 不带 LYCFG 魔数：旧版明文（或用户手放的其他文件）—— 调用方必须拒绝
+    #[allow(dead_code)]
     LegacyPlaintext(Vec<u8>),
 }
 
@@ -209,7 +211,9 @@ pub fn encode(plaintext: &[u8], mode: Mode) -> Result<Vec<u8>, String> {
 
 /// 解封容器。返回值三态：
 /// - `Ok(Container(bytes))` —— 校验通过；
-/// - `Ok(LegacyPlaintext(bytes))` —— 无魔数，按旧版明文透传（调用方迁移）；
+/// - `Ok(LegacyPlaintext(bytes))` —— 无魔数：**3.3.3（H-01）起所有调用方必须
+///   拒绝采用并回退安全默认值**（不再自动迁移/重签，否则等于替攻击者重签
+///   植入的危险配置）；
 /// - `Err(msg)` —— **带魔数但校验失败**（篡改 / 损坏 / 版本不识别）。
 ///   调用方必须拒绝采用（回退默认值），绝不能把 payload 当明文继续解析。
 pub fn decode(raw: &[u8]) -> Result<Decoded, String> {

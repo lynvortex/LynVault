@@ -156,7 +156,9 @@ struct RpcRequest {
     args: Value,
 }
 
-/// 业务命令白名单（与旧 main.rs `generate_handler!` 清单一一对应；3.2.0 移除 launch_gui_mode）
+/// 业务命令白名单（与旧 main.rs `generate_handler!` 清单一一对应；
+/// 3.3.3：launch_gui_mode 仍在白名单内 —— ui/app.js 的 #sd-gui「GUI启动」
+/// 按钮确实调用它，仅注释曾描述错误（L-26 已修正））
 const COMMANDS: &[&str] = &[
     "create_vault",
     "open_vault",
@@ -165,6 +167,9 @@ const COMMANDS: &[&str] = &[
     "import_files_batch",
     "import_folder",
     "import_dropped_paths",
+    "check_import_conflicts",
+    "begin_drag_export",
+    "start_extract_drag",
     "extract_files",
     "delete_files",
     "delete_folder",
@@ -258,18 +263,41 @@ impl Drop for InflightGuard {
     }
 }
 
+/// 3.3.3（M-16 修复）：尽力从原始请求头部提取数值 id —— 超大/非法载荷不再
+/// 静默丢弃（旧实现直接 return，前端 pending Map 里的 Promise 永久悬挂、
+/// 界面一直转圈），而是回执一个可解析的通用失败让调用方 reject。
+/// RpcRequest 的 id 位于 JSON 头部，扫描前 128 字节足够且不构成解析 oracle。
+fn extract_ipc_id(raw: &str) -> Option<u64> {
+    let head = &raw[..raw.len().min(128)];
+    let idx = head.find("\"id\"")?;
+    let rest = head[idx + 4..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 19 {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// wry IPC 回调（UI 线程）入口：解析请求 → 白名单校验 → 窗口动作直接入队 /
 /// 其余在工作线程执行。未知命令立即拒绝。
 pub fn handle_ipc(state: Arc<AppState>, raw: String) {
-    // 3.3.0（V-08）：超大载荷在 JSON 解析前拒绝（无 id 可回执，仅记告警）
+    // 3.3.0（V-08）：超大载荷在 JSON 解析前拒绝（避免无界解析分配）。
+    // 3.3.3（M-16 修复）：尽力回执通用失败，不让前端 Promise 永久悬挂。
     if raw.len() > MAX_IPC_PAYLOAD {
-        log::warn!("IPC 请求载荷过大（{} 字节），已忽略", raw.len());
+        log::warn!("IPC 请求载荷过大（{} 字节），已拒绝", raw.len());
+        if let Some(id) = extract_ipc_id(&raw) {
+            respond(id, Err("请求载荷过大，已拒绝".into()));
+        }
         return;
     }
     let req: RpcRequest = match serde_json::from_str(&raw) {
         Ok(r) => r,
         Err(e) => {
-            log::warn!("IPC 请求格式无效（已忽略）: {}", e);
+            log::warn!("IPC 请求格式无效（已拒绝）: {}", e);
+            if let Some(id) = extract_ipc_id(&raw) {
+                respond(id, Err("请求格式无效".into()));
+            }
             return;
         }
     };
@@ -378,14 +406,53 @@ fn parse_window_op(cmd: &str, args: &Value) -> Result<WindowOp, String> {
 
 /// 无 await 点的小型 executor：命令函数体在 RPC 工作线程同步完成。
 /// （所有命令均为「async fn + 同步 body」，保留 async 签名以对齐原命令层。）
+/// 3.3.3（L-21 修复）：Pending 分支改为基于 Condvar 的 parking waker ——
+/// 旧实现 `Waker::noop()` + `yield_now()` 忙等自旋，当前命令都立即 Ready
+/// 故未暴露；一旦未来在命令 future 中引入真正异步等待，worker 线程将
+/// 100% 占核空转。parking 版本 Pending 时阻塞在 Condvar 上，wake 唤醒重
+/// poll，CPU 占用为零。
 fn block_on<F: Future>(future: F) -> F::Output {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct Parker {
+        signaled: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl Parker {
+        fn park(&self) {
+            let mut g = self.signaled.lock().unwrap_or_else(|p| p.into_inner());
+            while !*g {
+                g = self.cv.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            *g = false;
+        }
+        fn wake(&self) {
+            let mut g = self.signaled.lock().unwrap_or_else(|p| p.into_inner());
+            *g = true;
+            self.cv.notify_one();
+        }
+    }
+    struct ParkerWaker(Arc<Parker>);
+    impl std::task::Wake for ParkerWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.wake();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.wake();
+        }
+    }
+
+    let parker = Arc::new(Parker {
+        signaled: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    let waker = Waker::from(Arc::new(ParkerWaker(parker.clone())));
+    let mut cx = Context::from_waker(&waker);
     let mut fut = pin!(future);
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
     loop {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(v) => return v,
-            Poll::Pending => std::thread::yield_now(),
+            Poll::Pending => parker.park(),
         }
     }
 }
@@ -481,9 +548,21 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 token: Option<String>,
                 src_paths: Vec<String>,
                 dest_base: String,
+                #[serde(default)]
+                conflict_action: Option<String>,
+                #[serde(default)]
+                overwrite_token: Option<String>,
             }
             let a: A = parse_args(cmd, args)?;
-            crate::commands::import_files_batch(state, a.token, a.src_paths, a.dest_base).await
+            crate::commands::import_files_batch(
+                state,
+                a.token,
+                a.src_paths,
+                a.dest_base,
+                a.conflict_action,
+                a.overwrite_token,
+            )
+            .await
         }
         "import_folder" => {
             #[derive(serde::Deserialize)]
@@ -493,9 +572,21 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 token: Option<String>,
                 src_folder: String,
                 dest_base: String,
+                #[serde(default)]
+                conflict_action: Option<String>,
+                #[serde(default)]
+                overwrite_token: Option<String>,
             }
             let a: A = parse_args(cmd, args)?;
-            crate::commands::import_folder(state, a.token, a.src_folder, a.dest_base).await
+            crate::commands::import_folder(
+                state,
+                a.token,
+                a.src_folder,
+                a.dest_base,
+                a.conflict_action,
+                a.overwrite_token,
+            )
+            .await
         }
         "import_dropped_paths" => {
             #[derive(serde::Deserialize)]
@@ -503,9 +594,54 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
             struct A {
                 paths: Vec<String>,
                 dest_base: String,
+                #[serde(default)]
+                conflict_action: Option<String>,
+                #[serde(default)]
+                overwrite_token: Option<String>,
             }
             let a: A = parse_args(cmd, args)?;
-            crate::commands::import_dropped_paths(state, a.paths, a.dest_base).await
+            crate::commands::import_dropped_paths(
+                state,
+                a.paths,
+                a.dest_base,
+                a.conflict_action,
+                a.overwrite_token,
+            )
+            .await
+        }
+        "check_import_conflicts" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                paths: Vec<String>,
+                dest_base: String,
+                mode: String,
+                #[serde(default)]
+                token: Option<String>,
+            }
+            let a: A = parse_args(cmd, args)?;
+            crate::commands::check_import_conflicts(state, a.paths, a.dest_base, a.mode, a.token)
+                .await
+        }
+        "start_extract_drag" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                vpaths: Vec<String>,
+                #[serde(default)]
+                token: Option<String>,
+            }
+            let a: A = parse_args(cmd, args)?;
+            crate::commands::start_extract_drag(state, a.token, a.vpaths).await
+        }
+        // 3.3.3（H-04）：拖出前的原生授权确认 + 短时令牌签发
+        "begin_drag_export" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                vpaths: Vec<String>,
+            }
+            let a: A = parse_args(cmd, args)?;
+            to_value(crate::commands::begin_drag_export(a.vpaths).await?)
         }
         "extract_files" => {
             #[derive(serde::Deserialize)]
@@ -794,9 +930,14 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 settings: Value,
                 #[serde(default)]
                 confirm_password: Option<String>,
+                // 3.3.3（M-05 修复）：传统 KDF 密钥文件分区的降级确认需要把
+                // key_file_data 传给 verify_current_password
+                #[serde(default)]
+                key_file_path: Option<String>,
             }
             let a: A = parse_args(cmd, args)?;
-            crate::commands::save_settings(state, a.settings, a.confirm_password).await?;
+            crate::commands::save_settings(state, a.settings, a.confirm_password, a.key_file_path)
+                .await?;
             Ok(Value::Null)
         }
         // ── 改密 / 审计 / 体检 ──
@@ -843,6 +984,13 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 target_password: String,
                 #[serde(default)]
                 key_file_path: Option<String>,
+                // 3.3.3（M-11 修复）：目标分区启用自己的文件密钥二因子时，
+                // 其 wrapped_key 用目标分区盐派生的混合 KEK 加密 —— 必须提供
+                // 目标分区的文件密钥（经对话框令牌核验），会话内响应解不开
+                #[serde(default)]
+                target_file_key_path: Option<String>,
+                #[serde(default)]
+                target_file_key_token: Option<String>,
             }
             let a: A = parse_args(cmd, args)?;
             crate::commands::set_duress_mark(
@@ -850,6 +998,8 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 a.target_alias,
                 a.target_password,
                 a.key_file_path,
+                a.target_file_key_path,
+                a.target_file_key_token,
             )
             .await?;
             Ok(Value::Null)
@@ -862,6 +1012,10 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 target_password: String,
                 #[serde(default)]
                 key_file_path: Option<String>,
+                #[serde(default)]
+                target_file_key_path: Option<String>,
+                #[serde(default)]
+                target_file_key_token: Option<String>,
             }
             let a: A = parse_args(cmd, args)?;
             crate::commands::clear_duress_mark(
@@ -869,6 +1023,8 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
                 a.target_alias,
                 a.target_password,
                 a.key_file_path,
+                a.target_file_key_path,
+                a.target_file_key_token,
             )
             .await?;
             Ok(Value::Null)

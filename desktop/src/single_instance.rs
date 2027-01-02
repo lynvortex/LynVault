@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 前端就绪标志：app.js 初始化完成后调用 `frontend_ready` 命令置位。
-/// 转发请求到达时若前端尚未就绪，最多等待 60 秒再发事件，避免事件丢失。
+/// 转发请求到达时若前端尚未就绪，最多等待 15 秒再发事件，避免事件丢失。
 pub static FRONTEND_READY: AtomicBool = AtomicBool::new(false);
 
 /// 协议握手串（2.8.2 起 V2：hello 行携带 per-安装随机令牌）
@@ -114,9 +114,12 @@ fn load_or_create_si_config() -> SiConfig {
     }
 
     // 解析并校验字段合法性（端口在授权区间、令牌为 32 位 hex（128-bit））
+    // 3.3.3（L-17 修复）：令牌除长度外还必须全为 ASCII hex —— 含空格/非 hex
+    // 字符的令牌无法通过按空白切分的握手协议，会让单实例转发永久失效。
     fn parse_valid(bytes: &[u8]) -> Option<SiConfig> {
         let cfg: SiConfig = serde_json::from_slice(bytes).ok()?;
-        if (20000..40000).contains(&cfg.port) && cfg.token.len() == 32 {
+        let token_ok = cfg.token.len() == 32 && cfg.token.chars().all(|c| c.is_ascii_hexdigit());
+        if (20000..40000).contains(&cfg.port) && token_ok {
             Some(cfg)
         } else {
             None
@@ -138,20 +141,12 @@ fn load_or_create_si_config() -> SiConfig {
                         return cfg;
                     }
                 }
-                Ok(crate::config_codec::Decoded::LegacyPlaintext(bytes)) => {
-                    // 旧版明文：合法则原位迁移为容器（best-effort）
-                    if let Some(cfg) = parse_valid(&bytes) {
-                        if let Ok(json) = serde_json::to_string(&cfg) {
-                            if let Ok(blob) =
-                                crate::config_codec::encode(json.as_bytes(), si_mode())
-                            {
-                                if write_si_config(p, &blob).is_ok() {
-                                    log::info!("si.json 已迁移到 LYCFG 容器格式");
-                                }
-                            }
-                        }
-                        return cfg;
-                    }
+                Ok(crate::config_codec::Decoded::LegacyPlaintext(_)) => {
+                    // 3.3.3（H-01 修复）：si.json 明文不再信任/迁移 —— 旧实现会
+                    // 用正确密钥把攻击者植入的明文重签成合法容器（可替换单实例
+                    // 回环端口/令牌）。现在按「疑似篡改」处理：拒绝采用，落到
+                    // 下方重新随机生成（即端口与令牌轮换，重定向随之失效）。
+                    log::warn!("si.json 为旧版明文格式（疑似被篡改），将重新生成容器配置");
                 }
             }
         }
@@ -432,7 +427,7 @@ pub fn server_loop() {
 }
 
 /// 处理单个转发连接（令牌握手 → 收路径 → 校验 → 回执 → 触发打开）。
-/// 在独立线程中运行，因此 `handle_vault_request` 等待前端就绪（最长 60 秒）
+/// 在独立线程中运行，因此 `handle_vault_request` 等待前端就绪（最长 15 秒）
 /// 不再阻塞 accept 循环。
 /// 2.8.2（L2）：令牌不符直接断开，不回执、不收路径。
 fn handle_connection(stream: TcpStream, expected_token: &str, active: Arc<AtomicUsize>) {
@@ -537,15 +532,16 @@ fn handle_vault_request(path: String) {
         let _ = tx.send(path);
         return;
     }
-    // 等前端就绪（最长 60 秒），避免事件发出去时 webview 还没注册监听器。
+    // 等前端就绪（3.3.3 L-17 修复：60s → 15s，降低占用并发槽位的时长上限；
+    // 正常启动远快于该值，超时即放弃，不无限占用）。
     // 2.8.2：以 100ms 忙轮询等待 —— 等待期间占用一个并发槽（上限 8），
     // 超时即放弃，不无限占用。
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !FRONTEND_READY.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
     if !FRONTEND_READY.load(Ordering::SeqCst) {
-        log::warn!("前端 60 秒内未就绪，丢弃打开请求");
+        log::warn!("前端 15 秒内未就绪，丢弃打开请求");
         return;
     }
     focus_existing_window();

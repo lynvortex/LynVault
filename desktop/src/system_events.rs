@@ -102,20 +102,37 @@ pub(crate) fn trigger_lock() {
         guard.clone()
     };
     if let Some(lock) = app {
-        std::thread::spawn(move || {
-            // 2.8.2：catch_unwind 保证 LOCK_IN_FLIGHT 无论成败都复位 ——
-            // 旧实现线程 panic（WinRT / emit）后标志永久卡 true，
-            // 本会话后续所有锁屏/睡眠自动关柜静默失效
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lock();
-            }));
-            if result.is_err() {
-                log::warn!("系统事件触发的关柜线程 panic（已恢复）");
+        // 3.3.3（L-18 修复）：改用 Builder::spawn 并处理 Result —— 裸
+        // thread::spawn 在线程资源耗尽时 panic，回调 unwind 会中止进程；且
+        // spawn 失败时 LOCK_IN_FLIGHT 永久停留 true，后续锁屏/睡眠热键锁柜
+        // 全部静默失效。RAII guard 保证 spawn 失败时标志在当前栈自动复位；
+        // spawn 成功时把复位责任移交新线程（forget 当前栈 guard）。
+        struct FlightGuard;
+        impl Drop for FlightGuard {
+            fn drop(&mut self) {
+                LOCK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            LOCK_IN_FLIGHT.store(false, Ordering::SeqCst);
-        });
+        }
+        let guard_on_error = FlightGuard;
+        let spawned = std::thread::Builder::new()
+            .name("lv-lock".into())
+            .spawn(move || {
+                // 2.8.2：catch_unwind 保证 LOCK_IN_FLIGHT 无论成败都复位 ——
+                // 旧实现线程 panic（WinRT / emit）后标志永久卡 true，
+                // 本会话后续所有锁屏/睡眠自动关柜静默失效
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    lock();
+                }));
+                if result.is_err() {
+                    log::warn!("系统事件触发的关柜线程 panic（已恢复）");
+                }
+                LOCK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        if spawned.is_ok() {
+            std::mem::forget(guard_on_error);
+        }
     } else {
-        LOCK_IN_FLIGHT.store(false, Ordering::SeqCst);
+        LOCK_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

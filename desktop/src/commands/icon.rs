@@ -167,6 +167,16 @@ pub(crate) fn read_windows_file_icon(ext: &str) -> Result<String, String> {
     let mut pixels: Vec<u8> = vec![0u8; img_size];
 
     // 第二次调用取像素
+    // 3.3.3（L-13 修复）：第一次调用（尺寸查询模式）会让系统把位图**原生**
+    // 色深写回 biBitCount —— 旧实现复用未修改的 bi，原生 24 位时像素按 24
+    // 位写出而解析按 4 字节 BGRA 读取，颜色与图像位置错乱。显式请求 32 位
+    // BGRA 并在调用后校验。
+    {
+        use windows::Win32::Graphics::Gdi::BI_RGB;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+        bi.bmiHeader.biSizeImage = img_size as u32;
+    }
     let n2 = unsafe {
         GetDIBits(
             hdc,
@@ -180,6 +190,9 @@ pub(crate) fn read_windows_file_icon(ext: &str) -> Result<String, String> {
     };
     if n2 == 0 {
         return Err("GetDIBits 取像素失败".into());
+    }
+    if bi.bmiHeader.biBitCount != 32 {
+        return Err("GetDIBits 未按 32 位色深返回（图标格式异常）".into());
     }
 
     // 恢复 DC 旧对象

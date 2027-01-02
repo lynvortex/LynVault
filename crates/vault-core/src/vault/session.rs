@@ -142,6 +142,15 @@ impl Vault {
             }
             file.set_len(0)?;
             file.seek(SeekFrom::End(0))?;
+            #[cfg(unix)]
+            {
+                // 3.3.3（L-06 修复）：覆盖已存在的非保险柜文件时沿用旧 inode 的
+                // 宽松权限（POSIX open 忽略 .mode 参数，如 0644 同机其他用户可
+                // 读取完整密文离线猜口令）—— 截断后立即收紧到 0600，与新建
+                // 分支 fs_util 的 opts.mode(0o600) 同一水位。
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
         }
         // 3.0.1（P0 #1 修复）：同名旧保险柜崩溃遗留的头部日志在此清除 ——
         // 否则新建柜首次打开时恢复逻辑会把**旧**头部快照覆盖到**新**柜上。
@@ -477,7 +486,10 @@ impl Vault {
         // 3.0.1（P0 #1 修复）：先收敛上一次头部写入崩溃遗留的日志边车
         //（若有）—— 恢复发生在任何读取判定之前，保证本次打开看到的是
         // 一致的头部（写入完成态或上一轮快照，二者必居其一）。
-        recover_header_from_journal(&mut file, path);
+        // 3.3.3（L-07 修复）：头部被日志恢复 = 上次写入中断或**版本错配回滚**
+        //（旧 .lyt + 另一时期的日志会让改密前的旧密码重新生效 / 后加的二因子
+        // 失效）。恢复事件写入会话审计并在开柜后对用户可见，不再完全静默。
+        self.journal_restored = recover_header_from_journal(&mut file, path);
         // 2.8.0：先嗅探 magic + 版本字节，再按格式读取对应大小的头部
         // （v4 文件总长可能不足 2048 字节，不能直接按 v5 头部大小读取）
         // 3.0.0（M-2）：嗅探扩展到 41 字节 —— 顺手读出头部保留区的挑战盐
@@ -718,6 +730,12 @@ impl Vault {
                 audit.add("警告：审计链存在无法校验的条目，部分历史记录可能被篡改或损坏");
             }
             audit.add("保险柜已解锁");
+            if self.journal_restored {
+                self.journal_restored = false;
+                // 3.3.3（L-07 修复）：头部回滚/恢复对用户可见（可能是版本错配
+                // —— 旧密码重新生效 / 后加的二因子失效，请立即检查）
+                audit.add("警告：本次打开从 .hdr.journal 恢复了头部快照（上次头部写入中断或版本错配）；请确认当前密码与二因子状态是否仍符合预期");
+            }
             self.audit = Some(audit);
 
             self.file = Some(file);
@@ -986,6 +1004,12 @@ impl Vault {
                 audit.add("提示：头部签名与当前分区密钥不一致（多分区跨签名或历史版本遗留），已重新签名迁移");
             }
             audit.add("保险柜已解锁");
+            if self.journal_restored {
+                self.journal_restored = false;
+                // 3.3.3（L-07 修复）：头部回滚/恢复对用户可见（可能是版本错配
+                // —— 旧密码重新生效 / 后加的二因子失效，请立即检查）
+                audit.add("警告：本次打开从 .hdr.journal 恢复了头部快照（上次头部写入中断或版本错配）；请确认当前密码与二因子状态是否仍符合预期");
+            }
             self.audit = Some(audit);
 
             self.file = Some(file);
@@ -1295,20 +1319,30 @@ impl Vault {
         file.seek(SeekFrom::Start(p.index_offset))?;
         let mut enc_index = vec![0u8; p.index_length as usize];
         file.read_exact(&mut enc_index)?;
-        let index_json = match decrypt_gcm(&keys.enc_key, &enc_index, b"index") {
-            Some(j) => j,
-            None => {
-                secure_wipe_vec(enc_index);
-                return Err(VaultError::DecryptFailed);
-            }
+        // 3.3.3（L-01 修复）：JSON 反序列化 / 布局校验失败的 `?` 早退路径
+        // 不得遗留解密后的索引明文 —— 解析与校验收口到内层闭包，全部出口
+        // 返回后才统一清零两个明文缓冲（对照 duress.rs 的 Zeroizing 用法）。
+        let index = {
+            let index_json = match decrypt_gcm(&keys.enc_key, &enc_index, b"index") {
+                Some(j) => j,
+                None => {
+                    secure_wipe_vec(enc_index);
+                    return Err(VaultError::DecryptFailed);
+                }
+            };
+            let parsed: Result<Index, VaultError> = (|| {
+                let idx: Index = serde_json::from_slice(&index_json)?;
+                // 3.0.1（F3/F4/F5 根治）：索引布局自洽性校验 —— 矛盾的 size/length/
+                // layout 在加载时拒绝，而非在提取/媒体/擦除的算术路径上爆雷
+                idx.validate(file_size)?;
+                Ok(idx)
+            })();
+            let idx = parsed;
+            secure_wipe_vec(index_json);
+            idx
         };
-        let index: Index = serde_json::from_slice(&index_json)?;
-        // 3.0.1（F3/F4/F5 根治）：索引布局自洽性校验 —— 矛盾的 size/length/
-        // layout 在加载时拒绝，而非在提取/媒体/擦除的算术路径上爆雷
-        index.validate(file_size)?;
         secure_wipe_vec(enc_index);
-        secure_wipe_vec(index_json);
-        Ok(index)
+        index
     }
 
     // ═══════════════ 索引操作 ═══════════════
@@ -1365,18 +1399,21 @@ impl Vault {
         // 步骤 1：写新索引到末尾（不擦旧索引）
         let (new_off, new_len) = save_index_to_file(file, enc_key, &idx)?;
 
-        // 步骤 2：更新内存中的分区信息。
-        // 3.0.1（#4 修复）：审计锚点推进移到**索引写入成功之后** —— 旧实现
-        // 落盘前就改内存锚，写入失败后内存锚超前于磁盘，后续任意一次头部
-        // 重写会把错位锚持久化 → 下次开柜「锚点不符」假篡改警告。
-        self.partitions[active].audit_count = idx.audit.len() as u32;
-        self.partitions[active].index_offset = new_off;
-        self.partitions[active].index_length = new_len;
+        // 步骤 2（3.3.3 M-10 修复）：在**克隆出的分区列表**上更新偏移并写头部，
+        // 头部落盘成功后才把新偏移提交到内存 —— 旧实现在 update_header 失败
+        // （磁盘满 / AV 锁定 / I/O 错误）时直接返回：内存 partitions 已指向
+        // 尚未持久化的新索引、cached_index 仍是旧索引，下一次操作会在旧缓存
+        // 上继续修改并静默丢数据。对照 partition.rs / duress.rs 的
+        // 「先写头部、成功后提交内存」范式。
+        let mut new_partitions = self.partitions.clone();
+        // 3.0.1（#4 修复）：审计锚点推进只在头部写入成功后随 partitions 一起提交
+        new_partitions[active].audit_count = idx.audit.len() as u32;
+        new_partitions[active].index_offset = new_off;
+        new_partitions[active].index_length = new_len;
+        self.write_header_with(&new_partitions)?;
+        self.partitions = new_partitions;
 
-        // 步骤 3：更新头部偏移（持久化指向新索引）
-        self.update_header()?;
-
-        // 步骤 4：头部已落盘，现在安全擦除旧索引（C3 修复关键点）
+        // 步骤 3：头部已落盘，现在安全擦除旧索引（C3 修复关键点）
         // 即使此步失败/崩溃，新索引已可由头部定位，旧索引只是垃圾数据
         let file = self.file.as_mut().ok_or(VaultError::NotOpen)?;
         wipe_old_index_range(file, old_off, old_len);

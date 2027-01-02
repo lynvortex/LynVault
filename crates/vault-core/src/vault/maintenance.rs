@@ -681,6 +681,14 @@ impl Vault {
                     Some(f)
                 });
                 self.file = file;
+                // 3.3.3（L-22 修复）：重开失败不再保留「enc_key 等内存密钥仍在
+                // 而 file=None」的半开状态 —— is_open() 为 false 但桌面层旧实现
+                // 只看 guard.is_some() 会谎报已打开。现在统一清空全部会话字段，
+                // 保证 Vault 要么完整可用要么彻底关闭（桌面层 vault_open() 已
+                // 同步改为校验 is_open()）。
+                if self.file.is_none() {
+                    self.clear_secrets();
+                }
                 Err(e)
             }
         }
@@ -882,12 +890,30 @@ impl Vault {
             vpath,
             &layout,
         )?);
-        // 二进制判定：含 NUL 或非 UTF-8 → 跳过（不尝试有损解码）
-        if data.contains(&0) {
-            return Ok(None);
-        }
-        let Ok(text) = std::str::from_utf8(&data) else {
-            return Ok(None);
+        // 3.3.3（L-11 修复）：UTF-16（BOM）文本不再被 NUL 检查跳过 ——
+        // 3.3.2 已支持 UTF-16 预览/编辑，搜索却静默漏掉全部 UTF-16 文件。
+        // GBK / Big5 等非 UTF-8 无 BOM 编码仍跳过（vault-core 无编码转换
+        // 依赖），该残余限制与预览侧能力差异由 UI 说明。
+        let text: String = if data.starts_with(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = data[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else if data.starts_with(&[0xFE, 0xFF]) {
+            let units: Vec<u16> = data[2..]
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            if data.contains(&0) {
+                return Ok(None);
+            }
+            let Ok(t) = std::str::from_utf8(&data) else {
+                return Ok(None);
+            };
+            t.to_string()
         };
         let q_lower = q.to_lowercase();
         if q_lower.is_empty() {
@@ -1344,12 +1370,19 @@ impl Vault {
                     if let Some(active) = self.active_partition {
                         self.partitions[active] = old_part;
                     }
+                    // 3.3.3（L-22 修复）：回滚后内存缓存仍是整理后的新布局 ——
+                    // 丢弃缓存强制下次重读磁盘旧布局
+                    self.cached_index = None;
                     self.file = None;
                     let file = open_vault_rw(&vault_path).ok().and_then(|f| {
                         lock_vault_exclusive(&f).ok()?;
                         Some(f)
                     });
                     self.file = file;
+                    if self.file.is_none() {
+                        // 重开失败：清空全部会话字段（同 v4 升级回滚，见 L-22）
+                        self.clear_secrets();
+                    }
                 }
                 Err(e)
             }
@@ -1392,22 +1425,10 @@ impl Vault {
         // 交出会话句柄 —— 后续擦除与删除只作用于该句柄代表的文件对象
         let file = self.file.take().ok_or(VaultError::NotOpen)?;
 
-        // 清理会话状态（与 close 相同的密钥/缓存清理）
-        self.path = None;
-        if let Some(mut idx) = self.cached_index.take() {
-            idx.files.clear();
-            idx.folders.clear();
-            idx.audit.clear();
-        }
-        // 3.0.0：LockedKey 的 Drop 自带解锁 + 清零
-        drop(self.enc_key.take());
-        drop(self.auth_key.take());
-        drop(self.sign_key.take());
-        drop(self.data_key.take());
-        self.format_version = 0;
-        self.active_partition = None;
-        self.audit = None;
-        self.audit_dirty = false;
+        // 清理会话状态 —— 3.3.3（L-01 修复）：复用 clear_secrets（含索引
+        // 字符串的逐条 zeroize），消除与 clear_secrets 的内联重复副本
+        //（新增字段必须两处同时改，漏一处即残留）
+        self.clear_secrets();
 
         // 基于已持有的句柄完成 DoD 7-pass 擦除 + 删除（全程不按路径重开）。
         // 3.0.1（#6 修复）：擦除中途失败（瞬时占用 / I/O 错误）时旧实现直接

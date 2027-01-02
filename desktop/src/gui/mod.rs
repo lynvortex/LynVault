@@ -368,7 +368,7 @@ pub fn scan_vaults_in(dir: &Path) -> Vec<ScannedVault> {
 pub fn op_open(
     shared: SharedVault,
     path: String,
-    password: String,
+    mut password: String,
     key_file: Option<String>,
     file_key: Option<String>,
     use_file_key: bool,
@@ -380,7 +380,9 @@ pub fn op_open(
             if !lower.ends_with(".lyt") && !lower.ends_with(".vault") {
                 return Err("请选择 .lyt / .vault 保险柜文件".into());
             }
-            let key_data = crate::commands::load_key_file(&key_file)?;
+            // 3.3.3（L-05）：口令密钥文件字节用 Zeroizing 自动擦除（旧实现普通
+            // drop，错误路径残留）
+            let key_data = crate::commands::load_key_file(&key_file)?.map(zeroize::Zeroizing::new);
             // 二因子：响应只在后端从用户选定的文件内容派生（不经 UI 传递）
             let fk = if use_file_key {
                 let fk_path = file_key.as_deref().ok_or("请先选择文件密钥")?;
@@ -394,7 +396,7 @@ pub fn op_open(
             match vault.open_and_authenticate(
                 Path::new(&path),
                 &password,
-                key_data.as_deref(),
+                key_data.as_ref().map(|v| v.as_slice()),
                 fk.as_deref(),
             ) {
                 Ok(idx) => {
@@ -416,18 +418,22 @@ pub fn op_open(
                     Ok(idx)
                 }
                 Err(e) => {
-                    crate::commands::clear_session_file_key_response();
+                    // 3.3.3（M-02 修复）：失败分支不再清空会话文件密钥响应 ——
+                    // 此处 `*guard` 尚未被替换，旧柜 A 的会话响应被清空会让
+                    // 用户此后对柜 A 的改密/二因子操作全部报错
                     Err(vault_err(&e))
                 }
             }
         })();
+        // 3.3.3（L-05）：口令在唯一出口清零（普通 drop 会把明文归还堆分配器）
+        password.zeroize();
         let _ = tx.send(OpMsg::Finished(
             result.map(|_| OpPayload::Summary("保险柜已打开".into())),
         ));
     })
 }
 
-/// 新建保险柜（Vault::create 成功即建立会话，无需再次认证）
+/// 新建保险柜（3.3.3 M-03：临时文件原子化「创建 + 启用二因子」后建立会话）
 pub fn op_create(
     shared: SharedVault,
     path: String,
@@ -442,42 +448,107 @@ pub fn op_create(
             if !path.to_ascii_lowercase().ends_with(".lyt") {
                 return Err("新保险柜请使用 .lyt 后缀".into());
             }
-            let key_data = crate::commands::load_key_file(&key_file)?;
-            let mut vault = Vault::default();
-            match vault.create(Path::new(&path), &password, key_data.as_deref()) {
-                Ok(()) => {
-                    // 3.3.1：新建时勾选「使用文件密钥」→ 复用既有头部重包机制启用二因子
-                    let fk_resp = if use_file_key {
-                        let fk_path = file_key.as_deref().ok_or("请先选择文件密钥")?;
-                        let salt = vault.file_key_challenge_salt().map_err(|e| e.to_string())?;
-                        let resp = crate::commands::compute_file_key_response(fk_path, &salt)?;
-                        vault
-                            .enable_file_key_2fa(&password, key_data.as_deref(), &resp)
-                            .map_err(|e| e.to_string())?;
-                        Some(resp)
-                    } else {
-                        None
-                    };
-                    {
-                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                        // 3.3.0（V-27）：替换旧会话前安全关闭（审计落盘 + 密钥清零）
-                        if let Some(old) = guard.as_mut() {
-                            old.close();
-                        }
-                        *guard = Some(vault);
-                    }
-                    match fk_resp {
-                        Some(resp) => crate::commands::set_session_file_key_response(resp),
-                        None => crate::commands::clear_session_file_key_response(),
-                    }
-                    media_proxy::stop();
-                    crate::commands::media::clear_media_tokens();
-                    crate::clipboard_guard::start();
-                    Ok(())
-                }
-                Err(e) => Err(vault_err(&e)),
+            // 3.3.3（L-05）：口令密钥文件字节用 Zeroizing 自动擦除
+            let key_data = crate::commands::load_key_file(&key_file)?.map(zeroize::Zeroizing::new);
+            // 3.3.3（M-03 修复）：与主界面 create_vault 同款原子化「创建 +
+            // 启用二因子」—— 先在同目录随机临时文件中完整创建并启用 2FA，
+            // 全部成功落盘后再替换到目标路径；任何失败路径擦除并删除临时
+            // 文件，磁盘上不再遗留仅口令可开的孤儿柜。
+            let dest = Path::new(&path);
+            if dest.exists() && vault_core::is_vault_file(dest) {
+                return Err(
+                    "目标路径已存在一个保险柜文件，拒绝覆盖（请选择其他位置或先手动删除）".into(),
+                );
             }
+            use rand::RngCore;
+            let mut nb = [0u8; 8];
+            rand::rngs::OsRng.fill_bytes(&mut nb);
+            let hex: String = nb.iter().map(|b| format!("{:02x}", b)).collect();
+            let tmp_path = dest
+                .parent()
+                .unwrap_or(Path::new("."))
+                .join(format!(".lynvault-new-{}.lyt", hex));
+            let mut vault = Vault::default();
+            let setup: Result<Option<zeroize::Zeroizing<[u8; 20]>>, String> = (|| {
+                vault
+                    .create(
+                        &tmp_path,
+                        &password,
+                        key_data.as_ref().map(|v| v.as_slice()),
+                    )
+                    .map_err(|e| vault_err(&e))?;
+                let fk_resp = if use_file_key {
+                    let fk_path = file_key.as_deref().ok_or("请先选择文件密钥")?;
+                    let meta =
+                        std::fs::metadata(fk_path).map_err(|e| format!("文件密钥不可读: {}", e))?;
+                    if !meta.is_file() {
+                        return Err("文件密钥不可用（不是普通文件）".into());
+                    }
+                    let salt = vault.file_key_challenge_salt().map_err(|e| e.to_string())?;
+                    let resp = crate::commands::compute_file_key_response(fk_path, &salt)?;
+                    vault
+                        .enable_file_key_2fa(
+                            &password,
+                            key_data.as_ref().map(|v| v.as_slice()),
+                            &resp,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Some(resp)
+                } else {
+                    None
+                };
+                // 完整落盘并释放临时文件句柄，才能 rename
+                vault.close();
+                Ok(fk_resp)
+            })();
+            if let Err(e) = setup {
+                let _ = vault_core::wipe::dod_erase(&tmp_path, None);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            let fk_resp = setup.unwrap();
+            if dest.exists() {
+                if let Err(e) = std::fs::remove_file(dest) {
+                    let _ = vault_core::wipe::dod_erase(&tmp_path, None);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!("替换目标文件失败: {}", e));
+                }
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, dest) {
+                let _ = vault_core::wipe::dod_erase(&tmp_path, None);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("保险柜文件落位失败: {}", e));
+            }
+            // 以最终路径重新打开会话（顺带验证成品柜完整可开）
+            let mut vault = Vault::default();
+            vault
+                .open_and_authenticate(
+                    dest,
+                    &password,
+                    key_data.as_ref().map(|v| v.as_slice()),
+                    fk_resp.as_deref(),
+                )
+                .map_err(|e| vault_err(&e))?;
+            {
+                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                // 3.3.0（V-27）：替换旧会话前安全关闭（审计落盘 + 密钥清零）
+                if let Some(old) = guard.as_mut() {
+                    old.close();
+                }
+                *guard = Some(vault);
+            }
+            match fk_resp {
+                Some(resp) => crate::commands::set_session_file_key_response(resp),
+                None => crate::commands::clear_session_file_key_response(),
+            }
+            media_proxy::stop();
+            crate::commands::media::clear_media_tokens();
+            crate::clipboard_guard::start();
+            Ok(())
         })();
+        // 3.3.3（L-05）：口令在唯一出口清零
+        let mut password = password;
+        password.zeroize();
         let _ = tx.send(OpMsg::Finished(
             result.map(|_| OpPayload::Summary("保险柜已创建".into())),
         ));
@@ -962,6 +1033,11 @@ pub fn op_preview(shared: SharedVault, vpath: String, office_password: Option<St
             };
             Ok(preview)
         })();
+        // 3.3.3（L-05）：Office 文档口令在唯一出口清零
+        let mut office_password = office_password;
+        if let Some(ref mut p) = office_password {
+            p.zeroize();
+        }
         let _ = tx.send(OpMsg::Finished(result.map(OpPayload::Preview)));
     })
 }
@@ -1145,15 +1221,41 @@ pub fn op_defragment(shared: SharedVault) -> BusyOp {
     })
 }
 
-/// 销毁保险柜（不可恢复；成功后会话清空）
+/// 销毁保险柜（不可恢复；成功后会话清空）。
+/// 3.3.3（M-17 修复）：无论底层擦除成败都清空会话槽位并做**全部**全局收尾
+/// —— 旧实现成功后只做 `*guard = None`，剪贴板守护、文件密钥响应、媒体
+/// 代理、媒体令牌、内容搜索全部漏清。
+#[allow(clippy::redundant_closure_call)]
 pub fn op_destroy(shared: SharedVault) -> BusyOp {
     spawn_busy(OpKind::Destroy, "正在销毁保险柜", move |tx| {
         let result = (|| -> Result<(), String> {
-            let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-            let vault = guard.as_mut().ok_or("保险柜未打开")?;
-            vault.destroy().map_err(|e| vault_err(&e))?;
-            *guard = None;
-            Ok(())
+            let outcome = (|| -> Result<(), String> {
+                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                let (r, residual): (Result<(), String>, Option<String>) = match guard.as_mut() {
+                    Some(vault) => {
+                        let r = vault.destroy().map_err(|e| vault_err(&e));
+                        let residual = if r.is_err() {
+                            vault.get_path().map(|p| p.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        };
+                        (r, residual)
+                    }
+                    None => return Err("保险柜未打开".into()),
+                };
+                *guard = None;
+                r.map_err(|e| match residual {
+                    Some(p) => format!("{}（请手动删除残留文件：{}）", e, p),
+                    None => e,
+                })
+            })();
+            // 统一会话收尾（与主界面 cleanup_session_extras 同水位）
+            GUI_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            crate::clipboard_guard::stop();
+            crate::commands::clear_session_file_key_response();
+            media_proxy::stop();
+            crate::commands::media::clear_media_tokens();
+            outcome
         })();
         let _ = tx.send(OpMsg::Finished(
             result.map(|_| OpPayload::Summary("保险柜已销毁".into())),
@@ -1189,9 +1291,17 @@ pub fn op_verify(shared: SharedVault) -> BusyOp {
         let result = (|| -> Result<(usize, usize), String> {
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             let vault = guard.as_mut().ok_or("保险柜未打开")?;
+            // 3.3.3（L-25 修复）：进度消息 100ms 节流 —— 旧实现逐文件无条件
+            // send，大保险柜全量校验时无界消息队列瞬时积压数万条
+            let last_emit = std::cell::Cell::new(
+                std::time::Instant::now() - std::time::Duration::from_millis(200),
+            );
             let (total, broken) = vault
                 .verify_integrity(Some(|done: usize, total: usize, _current: &str| {
-                    let _ = tx.send(OpMsg::Progress(done, total));
+                    if last_emit.get().elapsed() >= std::time::Duration::from_millis(100) {
+                        last_emit.set(std::time::Instant::now());
+                        let _ = tx.send(OpMsg::Progress(done, total));
+                    }
                 }))
                 .map_err(|e| vault_err(&e))?;
             Ok((total, broken.len()))
@@ -1383,6 +1493,10 @@ pub fn op_settings_load() -> BusyOp {
 
 /// 保存设置。`enable_at` 非空表示同时启用持久化；为空时若未启用持久化则仅更新
 /// 进程内会话设置（本次运行有效，不写盘），与「保存设置」按钮语义一致。
+/// 3.3.3（M-05 修复）：`key_file` 为当前分区使用的传统 KDF 密钥文件 ——
+/// 降级确认需要把 key_file_data 传给 verify_current_password（旧实现硬编码
+/// None，密码正确也永远报错）。
+/// 3.3.3（M-04 修复）：开启「导入后擦除源文件」同样纳入降级判定。
 #[allow(clippy::too_many_arguments)]
 pub fn op_settings_save(
     shared: SharedVault,
@@ -1393,6 +1507,7 @@ pub fn op_settings_save(
     wipe_source_after_import: bool,
     mut confirm_password: String,
     enable_at: Option<crate::settings::ConfigLocation>,
+    key_file: Option<String>,
 ) -> BusyOp {
     spawn_busy(OpKind::SettingsSave, "正在保存设置", move |tx| {
         let result = (|| -> Result<SettingsView, String> {
@@ -1403,21 +1518,31 @@ pub fn op_settings_save(
             // 必须验证当前分区口令 —— 与主界面 commands::save_settings 同一水位。
             let current = crate::settings::load_effective();
             let lowered = (current.anti_screenshot && !anti_screenshot)
-                || (current.autolock_minutes > 0 && autolock_minutes == 0);
+                || (current.autolock_minutes > 0 && autolock_minutes == 0)
+                || (!current.wipe_source_after_import && wipe_source_after_import);
             if lowered {
                 let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(vault) = guard.as_mut() {
                     if vault.is_open() {
                         if confirm_password.is_empty() {
                             return Err(
-                                "降低安全设置（关闭防截屏 / 禁用自动锁）需要输入当前分区密码确认"
+                                "降低安全设置（关闭防截屏 / 禁用自动锁 / 开启导入后擦除源文件）需要输入当前分区密码确认"
                                     .into(),
                             );
                         }
+                        let key_data = crate::commands::load_key_file(&key_file)?;
                         let fk = session_file_key_response(vault)?;
-                        vault
-                            .verify_current_password(&confirm_password, None, fk.as_deref())
-                            .map_err(|_| "当前分区密码不正确，安全设置未更改".to_string())?;
+                        let verify = vault.verify_current_password(
+                            &confirm_password,
+                            key_data.as_deref(),
+                            fk.as_deref(),
+                        );
+                        if let Some(mut kd) = key_data {
+                            kd.zeroize();
+                        }
+                        if verify.is_err() {
+                            return Err("当前分区密码不正确，安全设置未更改".to_string());
+                        }
                     }
                 }
             }
@@ -1506,6 +1631,10 @@ pub fn op_duress_status(shared: SharedVault) -> BusyOp {
 }
 
 /// 设置 / 解除胁迫标记的共同后端（口令与密钥文件字节在所有路径上清零）。
+/// 3.3.3（M-11 修复）：目标分区启用自己的文件密钥二因子时，其 wrapped_key
+/// 用**目标分区盐**派生的混合 KEK 加密 —— 目标 == 当前分区复用会话响应；
+/// 否则需要显式提供目标分区的文件密钥（GUI 进程内可信 UI 直接选文件）。
+#[allow(clippy::too_many_arguments)]
 fn duress_mark_op(
     shared: SharedVault,
     kind: OpKind,
@@ -1513,6 +1642,7 @@ fn duress_mark_op(
     target_alias: String,
     mut target_password: String,
     key_file: Option<String>,
+    target_file_key: Option<String>,
     set_mark: bool,
 ) -> BusyOp {
     spawn_busy(kind, label, move |tx| {
@@ -1521,7 +1651,21 @@ fn duress_mark_op(
             let done = (|| -> Result<(), String> {
                 let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
                 let vault = guard.as_mut().ok_or("保险柜未打开")?;
-                let fk = crate::commands::session_file_key_response(vault)?;
+                let fk: Option<zeroize::Zeroizing<[u8; 20]>> = if target_alias
+                    == vault
+                        .get_active_partition()
+                        .map(|p| p.alias.clone())
+                        .unwrap_or_default()
+                {
+                    crate::commands::session_file_key_response(vault)?
+                } else if let Some(p) = target_file_key.as_deref() {
+                    let salt = vault
+                        .file_key_challenge_salt_for(&target_alias)
+                        .map_err(|e| vault_err(&e))?;
+                    Some(crate::commands::compute_file_key_response(p, &salt)?)
+                } else {
+                    None
+                };
                 let fk_bytes = fk.as_ref().map(|z| **z);
                 if set_mark {
                     vault.set_duress_mark_on(
@@ -1564,6 +1708,7 @@ pub fn op_duress_set_mark(
     target_alias: String,
     target_password: String,
     key_file: Option<String>,
+    target_file_key: Option<String>,
 ) -> BusyOp {
     duress_mark_op(
         shared,
@@ -1572,6 +1717,7 @@ pub fn op_duress_set_mark(
         target_alias,
         target_password,
         key_file,
+        target_file_key,
         true,
     )
 }
@@ -1581,6 +1727,7 @@ pub fn op_duress_clear_mark(
     target_alias: String,
     target_password: String,
     key_file: Option<String>,
+    target_file_key: Option<String>,
 ) -> BusyOp {
     duress_mark_op(
         shared,
@@ -1589,6 +1736,7 @@ pub fn op_duress_clear_mark(
         target_alias,
         target_password,
         key_file,
+        target_file_key,
         false,
     )
 }
@@ -1717,10 +1865,25 @@ pub fn is_image_ext(ext: &str) -> bool {
 }
 
 /// 音视频（GUI 不内置解码播放，提示提取后播放）
+/// 3.3.3（L-10 修复）：对齐主界面媒体扩展名列表（补 m4v / oga / opus）——
+/// 旧实现少这三个扩展名，双击会被当普通文本解析
 pub fn is_media_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "mp4" | "webm" | "mkv" | "mov" | "avi" | "mp3" | "ogg" | "wav" | "flac" | "m4a" | "aac"
+        "mp4"
+            | "webm"
+            | "mkv"
+            | "mov"
+            | "avi"
+            | "mp3"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "wav"
+            | "flac"
+            | "m4a"
+            | "m4v"
+            | "aac"
     )
 }
 
@@ -1732,10 +1895,12 @@ pub fn is_binary_ext(ext: &str) -> bool {
     )
 }
 
-/// 解码图片为 RGBA（image crate，已启用 png/jpeg/gif/bmp/webp/tiff feature）
+/// 解码图片为 RGBA（image crate，已启用 png/jpeg/gif/bmp/webp/tiff feature）。
+/// 3.3.3（M-19 修复）：改用与主界面**共用**的 `image_safety::limited_reader`
+/// —— 8192×8192 像素上限 + 256MiB 解码分配预算（模块注释一直宣称共用，
+/// 旧实现实际未调用；超大像素炸弹在 GUI 中可直接 OOM abort）。
 fn decode_image(data: &[u8], name: &str) -> Result<PreviewData, String> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(data))
-        .with_guessed_format()
+    let reader = crate::image_safety::limited_reader(data)
         .map_err(|e| format!("图片格式识别失败（{}）：{}", name, e))?;
     let img = reader
         .decode()
@@ -1945,6 +2110,9 @@ fn install_platform_guards(shared: SharedVault, force_lock_tx: Sender<()>) {
     }
     // 系统级空闲看门狗：GetLastInputInfo 在 WebView/窗口消息节流时仍可靠，
     // 与前端帧内 track_activity 形成双层防护。
+    // 3.3.3（M-06 修复）：统一读 `load_effective()`（磁盘配置优先、否则进程内
+    // 会话设置）—— 旧实现读 load_active()，未启用持久化时用户在设置里改的
+    // 自动锁时长不生效。
     std::thread::Builder::new()
         .name("gui-idle-watchdog".into())
         .spawn(move || loop {
@@ -1953,9 +2121,7 @@ fn install_platform_guards(shared: SharedVault, force_lock_tx: Sender<()>) {
             if !open {
                 continue;
             }
-            let minutes = crate::settings::load_active()
-                .map(|(_, s)| s.autolock_minutes)
-                .unwrap_or(2);
+            let minutes = crate::settings::load_effective().autolock_minutes;
             if minutes == 0 {
                 continue; // 用户显式禁用自动锁定
             }

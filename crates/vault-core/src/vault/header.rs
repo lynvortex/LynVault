@@ -262,28 +262,35 @@ pub(crate) fn write_header_bytes_journaled(
 /// 3.0.1（P0 #1 修复）：打开路径调用 —— 收敛上一次头部写入崩溃遗留的日志。
 /// 须已持有独占句柄（open_vault_rw + lock_vault_exclusive 之后、任何读判定
 /// 之前）。静默容错：任何失败都不阻塞打开（最坏保持现状，日志留给下次）。
-pub(crate) fn recover_header_from_journal(file: &mut File, vault_path: &Path) {
+/// 返回值：是否实际执行了「用日志覆盖正式头部」的恢复。
+/// 3.3.3（L-07 修复）：恢复事件不再完全静默 —— 该事件可能意味着版本错配
+/// （旧 .lyt + 另一时期的日志），旧 salt/wrapped_key 重新生效（改密前的旧
+/// 密码可重新打开 / 后加的二因子失效）。调用方把它写入审计并告警。
+pub(crate) fn recover_header_from_journal(file: &mut File, vault_path: &Path) -> bool {
     let jp = journal_path(vault_path);
     // 3.1.1（审计修复）：先按元数据封顶再读 —— 旧实现 `std::fs::read` 无上限，
     // 同目录被塞入数 GB 的 `.hdr.journal`（云同步回灌 / 本地低权限写者）会让
     // 打开保险柜时一次性分配至 OOM/abort（可用性 DoS：整柜打不开）。
     let Ok(meta) = std::fs::metadata(&jp) else {
-        return; // 无日志 = 常态
+        return false; // 无日志 = 常态
     };
     // 有效日志必为完整头部快照（≤ HEADER_SIZE_V5）
     if meta.len() > HEADER_SIZE_V5 as u64 {
         let _ = std::fs::remove_file(&jp);
         sync_parent_dir(vault_path);
-        return;
+        return false;
     }
     let size = meta.len() as usize;
     let mut data = vec![0u8; size];
     {
-        let Ok(mut jf) = File::open(&jp) else {
-            return;
+        // 3.3.3（L-07 修复）：改用 open_read_nofollow —— 旧 `File::open` 跟随
+        // 符号链接，日志路径可被重定向到任意可读文件（其内容经「覆盖头部」
+        // 路径间接影响打开判定）
+        let Ok(mut jf) = crate::vault::fs_util::open_read_nofollow(&jp) else {
+            return false;
         };
         if jf.read_exact(&mut data).is_err() {
-            return; // 读取期间被改动：留给下次打开
+            return false; // 读取期间被改动：留给下次打开
         }
     }
     // 日志必须是完整头部快照：长度与版本字节互相印证（防半截日志被当成
@@ -297,13 +304,13 @@ pub(crate) fn recover_header_from_journal(file: &mut File, vault_path: &Path) {
         // 要么本就等不到有效快照 —— 删除避免永久滞留
         let _ = std::fs::remove_file(&jp);
         sync_parent_dir(vault_path);
-        return;
+        return false;
     }
     // 文件本体短于头部：头部层无法修复（外部截断），清日志并放行
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if file_len < size as u64 {
         let _ = std::fs::remove_file(&jp);
-        return;
+        return false;
     }
     // 与当前头部逐字节比对：一致 = 原地写已完成（仅日志删除失败遗留）→ 清理
     let mut current = vec![0u8; size];
@@ -315,7 +322,7 @@ pub(crate) fn recover_header_from_journal(file: &mut File, vault_path: &Path) {
     if same {
         let _ = std::fs::remove_file(&jp);
         sync_parent_dir(vault_path);
-        return;
+        return false;
     }
     // 不一致 = 原地写未完成 → 用完整快照恢复头部
     let restored = file
@@ -329,6 +336,7 @@ pub(crate) fn recover_header_from_journal(file: &mut File, vault_path: &Path) {
     }
     // 恢复失败保留日志，下次打开重试
     sync_parent_dir(vault_path);
+    restored
 }
 
 /// 3.0.1（P0 #1 修复）：锁定区部分更新（开柜失败计数 +1）同样经日志防撕裂

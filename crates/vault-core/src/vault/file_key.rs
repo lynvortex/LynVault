@@ -73,6 +73,22 @@ impl Vault {
         Ok(self.file_key_salt)
     }
 
+    /// 3.3.3（M-11 修复）：指定分区的文件密钥挑战盐 —— 跨分区胁迫标记 /
+    /// 解除时，目标分区启用自己的二因子则其 wrapped_key 用**目标分区盐**
+    /// 派生的混合 KEK 加密，当前会话响应（按当前分区盐派生）解不开；命令层
+    /// 需按目标分区盐现场派生响应。盐为头部公开字段，派生安全性不变。
+    pub fn file_key_challenge_salt_for(&self, alias: &str) -> Result<[u8; 32], VaultError> {
+        if !self.is_open() {
+            return Err(VaultError::NotOpen);
+        }
+        let p = self
+            .partitions
+            .iter()
+            .find(|p| p.alias == alias)
+            .ok_or(VaultError::PartitionNotFound)?;
+        Ok(p.salt)
+    }
+
     /// 当前分区是否以混合 KEK 包裹（会话状态，由打开时实际命中的路径判定）。
     pub fn is_file_key_2fa_active(&self) -> Result<bool, VaultError> {
         if !self.is_open() {

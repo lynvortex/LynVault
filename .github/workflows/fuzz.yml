@@ -62,7 +62,7 @@ jobs:
         run: |
           # cargo-fuzz 自动使用并回填 fuzz/corpus/<target>（种子语料已入库）
           cargo fuzz run ${{ matrix.target }} --fuzz-dir fuzz \
-            -- -max_total_time=60 -rss_limit_mb=2560
+            -- -max_total_time=60 -timeout=30 -rss_limit_mb=2560
       - name: Upload crash artifacts
         if: failure()
         # actions/upload-artifact v4.6.2
@@ -91,7 +91,7 @@ jobs:
       - name: Fuzz smoke (index_layout, 30s)
         run: |
           cargo fuzz run index_layout --fuzz-dir fuzz \
-            -- -max_total_time=30 -rss_limit_mb=2560
+            -- -max_total_time=30 -timeout=30 -rss_limit_mb=2560
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

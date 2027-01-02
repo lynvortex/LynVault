@@ -222,6 +222,12 @@ const tauriInvoke = async (cmd, args) => {
         return { text: '中文测试：保险柜', encoding: 'GB18030', bom: false, editable: true, note: '已识别编码：GB18030' };
     }
     if (cmd === 'update_text_content') { calls.lastSave = args; return null; }
+    // 3.3.3：导入重复文件冲突预检与原生拖出桩
+    if (cmd === 'check_import_conflicts') {
+        calls.lastConflictCheck = args;
+        return { conflicts: ['/dup.txt'], overwriteToken: 'mock-overwrite-token' };
+    }
+    if (cmd === 'start_extract_drag') { calls.lastDragOut = args; return { ok: 1, fail: 0, status: 'dropped', errors: [] }; }
     // 3.0.1（#32 修复）：后端 list_folder 返回结构化**数组** —— 旧 mock 是
     // 对象，(data||[]).map 抛错走 catch 分支，buildFileRow 0 覆盖且冒烟 PASS。
     // 返回两行真实形状数据驱动完整渲染链（buildFileRow → mountRows）。
@@ -468,6 +474,31 @@ try {
             let prevented = false;
             for (const h of ctx) h.fn({ preventDefault() { prevented = true; } });
             ok.push(['global contextmenu blocked before vault opens', prevented]);
+        }
+
+        // 3.3.3 回归：重复文件弹窗提供「覆盖 / 跳过 / 取消」并透传令牌；
+        // 原生拖出调用 start_extract_drag 传入所选 vpaths。
+        {
+            const r = await vm.runInContext(`(async () => {
+                const d = askImportConflictResolution({
+                    paths: ['C:/tmp/dup.txt'], destBase: '/', mode: 'files', token: 't'
+                });
+                await new Promise(r => setImmediate(r));
+                const title = $('dialog-title').textContent;
+                const btns = [...$('dialog-buttons').querySelectorAll('button')].map(b => b.textContent);
+                const overwrite = btns.includes('覆盖') && btns.includes('跳过重复项') && btns.includes('取消');
+                const b = [...$('dialog-buttons').querySelectorAll('button')].find(x => x.textContent === '覆盖');
+                if (b) b.onclick();
+                const res = await d;
+                await startExtractDrag(['/a.txt', '/folder']);
+                return { title, overwrite, res };
+            })()`, sandbox);
+            ok.push(['duplicate import dialog offers overwrite/skip/cancel',
+                r.title === '重复文件提示' && r.overwrite]);
+            ok.push(['overwrite choice carries one-time token',
+                r.res && r.res.action === 'overwrite' && r.res.overwriteToken === 'mock-overwrite-token']);
+            ok.push(['drag-out invokes start_extract_drag with vpaths',
+                calls.lastDragOut && calls.lastDragOut.vpaths.join(',') === '/a.txt,/folder']);
         }
 
         console.log('DEBUG: parsed inputs =', sandbox.__parsed || 0);

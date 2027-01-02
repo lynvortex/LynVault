@@ -237,8 +237,15 @@ pub fn decode_text(data: &[u8], edit_max: usize) -> DecodedText {
     }
 
     // 3) 严格 UTF-8（原行为完全兼容）
+    // 3.3.3（L-10 修复）：补上 plausible 检查 —— 合法 UTF-8 不等于可编辑
+    // 文本：含 U+FFFD 之外的裸控制字符 / 大量 NUL 字节的二进制（如带 0x00
+    // 填充的伪文本）会被旧实现直接判为可编辑 UTF-8，用户保存后改写损坏。
     if let Ok(s) = std::str::from_utf8(data) {
-        return finish(s.to_owned(), "UTF-8".into(), false, edit_max);
+        if plausible(s) {
+            return finish(s.to_owned(), "UTF-8".into(), false, edit_max);
+        }
+        // 合法 UTF-8 但含控制字符噪声：可预览但只读（不允许编辑保存改写二进制）
+        return unreadable(s.to_owned(), "内容包含控制字符（疑似二进制数据），只读预览");
     }
 
     // 4) 遗留多字节编码：强往返校验 + 字符分布打分消歧

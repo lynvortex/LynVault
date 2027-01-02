@@ -1,6 +1,6 @@
 # LynVault 技术详解
 
-面向安全研究者、审计人员与开发者的架构与实现说明。当前版本：**3.3.2**。
+面向安全研究者、审计人员与开发者的架构与实现说明。当前版本：**3.3.3**（54 项全面安全审计整改版，变更明细见 [`updates.md`](updates.md) 的 3.3.3 章节）。
 
 | 文档 | 用途 |
 |---|---|
@@ -147,7 +147,7 @@ LynVault 是一个桌面端抗取证加密文件管理系统：保险柜为单�
 - **空闲自动锁定**：无鼠标/键盘操作满 2 分钟自动关闭保险柜并回到启动弹窗；触发时若有未保存的文本编辑，先走正常加密保存流程再关闭（不丢数据）。时长可在设置中调整（0 = 禁用）。**2.8.2 起后端兜底**：Rust 侧以 `GetLastInputInfo` 做系统级空闲检测（每 5 秒轮询），WebView 被后台节流或渲染进程挂起时前端定时器失效仍能锁定
 - **系统事件自动关闭**（Windows）：锁屏、睡眠（含合盖）、注销时立即关闭保险柜并回到启动弹窗
 - **防截屏**（Windows）：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` —— 本窗口不出现在截屏、录屏、远程共享画面中（Win10 2004+ 完全隐藏，旧系统显示为黑块；无法阻止物理拍摄）。默认开启，设置中可关；3.3.1 起每次开关后以 `GetWindowDisplayAffinity` 复核实际状态，关闭时强制 `WDA_NONE` 并在 DWM 缓存未刷新时触发 `SWP_FRAMECHANGED` 重试，且仅在应用成功后保存设置
-- **剪贴板保护**（Windows，3.3.2 改为按来源精准清理）：保险柜打开期间监听剪贴板更新，但**只对来源于本应用的内容介入** —— 私有格式 `LynVault.Secret` 或剪贴板 owner 为本进程 / 本进程派生的后代进程（覆盖 WebView2）。识别到本应用内容后清一次 Win+V 历史并启动 30 秒尾沿定时器，到期若仍属本应用则 `EmptyClipboard`；关柜 / 锁柜时未到期的立即清空。其他软件复制的内容完全不受影响，不再出现「开柜期间全系统复制粘贴失效」
+- **剪贴板保护**（Windows，3.3.2 改为按来源精准清理）：保险柜打开期间监听剪贴板更新，但**只对来源于本应用的内容介入** —— 私有格式 `LynVault.Secret` 或剪贴板 owner 为本进程 / 本进程派生的后代进程（覆盖 WebView2）。识别到本应用内容后清一次 Win+V 历史并启动 30 秒尾沿定时器，到期若仍属本应用则 `EmptyClipboard`（3.3.3：剪贴板被其他程序短暂占用时清空任务保留并按 1s × 5 分钟预算重试，不再丢失；成功获取访问权后二次核对归属才清空，绝不误清他人内容）；关柜 / 锁柜时未到期的立即清空（占用时有界短重试）。其他软件复制的内容完全不受影响，不再出现「开柜期间全系统复制粘贴失效」
 
 ### 3.10 修改保险柜密码（2.8.0）
 
@@ -270,7 +270,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 | 系统时钟回拨 | 锁定状态额外使用单调时钟，防止进程内系统时间回拨绕过（跨重启回拨仍需系统时钟，见「已知限制」） |
 | 头部篡改 | 单分区严格要求签名匹配；2.6.1 起分区认证标签绑定头部字段（magic/版本/salt/别名/分区 salt），**任意分区数下**头部被篡改都会导致认证失败，不再有「多分区跳过校验」的降级路径 |
 | 删除时数据损坏 | 所有删除路径统一「先 `save_index` 标记删除，再覆写密文」，覆写失败时密文残留无害（索引已不指向） |
-| 恶意文件崩溃 | 索引长度上限 + `checked_add` 防溢出；Office 预览解压尺寸上限（防 zip 炸弹）+ ZIP 条目数/工作表数/单表行数上限（2.5.1，防元数据 OOM）；`.xls` BIFF 预扫描对齐 calamine 0.41 的 Dimensions 布局（BIFF5 4×u16 / BIFF8 u32+u32+u16+u16）、按工作表独立计量包围盒并跳过嵌套子流（3.3.2 修复标准 BIFF8 误报「下溢攻击」）；导入/加载文件大小上限（防 OOM） |
+| 恶意文件崩溃 | 索引长度上限 + `checked_add` 防溢出；Office 预览解压尺寸上限（防 zip 炸弹）+ ZIP 条目数/工作表数/单表行数上限（2.5.1，防元数据 OOM）；`.xls` BIFF 预扫描对齐 calamine 0.41 的 Dimensions 布局（BIFF5 4×u16 / BIFF8 u32+u32+u16+u16）、按工作表独立计量包围盒并跳过嵌套子流（3.3.2 修复标准 BIFF8 误报「下溢攻击」），3.3.3 起另设跨表累计面积（64M 格）与表数量（200）上限、`Xls::new_with_options` 8M 格全簿预算；`.xlsx` 预扫描按 OPC 包关系解析真实 worksheet/sharedStrings 路径，提取改流式逐单元格读取（不再物化稠密 Range，行/列/文本预算前移到流式过程）；导入/加载文件大小上限（防 OOM） |
 | 销毁路径 TOCTOU | 保险柜销毁全程使用**预打开句柄**操作目标文件（2.5.1）：擦除与删除均作用于句柄而非路径，消除「检查-再删除」竞态窗口；Windows 上句柄关闭时由系统直接删除（delete-on-close，不经路径） |
 | 加密路径 panic | 核心加解密 / 密钥派生函数移除 `expect`/`unwrap`（2.5.1），错误全部传播返回，不再因单个文件异常导致进程崩溃 |
 | 本地 IPC 滥用 | 单实例协议单行读取长度上限 + 每连接独立线程处理并设并发上限（2.6.1，防本地恶意进程超长行耗尽内存、慢连接阻塞转发）；系统图标缓存条目上限（2.5.1，防海量扩展名撑爆 WebView 内存） |
@@ -338,7 +338,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 - 分区别名以明文存储于头部（分区管理功能需要），真实分区数量可通过解析头部推断；未使用条目填充随机数据使其与真实条目结构不可区分。
 - 删除伪装分区时仅能擦除其索引区：该分区的文件密文因无分区密码无法定位，无法一并擦除；保险柜整体销毁时会一并擦除。
 - 单文件上限：v6 保险柜导入/提取 **1 TiB**（分块流式，内存恒定）；v4/v5 保险柜及 v6 存量 Legacy 条目为 256 MiB（整段加解密的内存固有限制）。应用内**预览/加载**上限 256 MiB（IPC 传输限制），Office 预览文本上限 64 MiB，超出请提取后查看；文本编辑上限 4 MB（超过自动只读预览，防止超大 textarea 卡死 WebView）
-- 文本编码探测（3.3.2）依赖字节级往返校验与汉字/假名分布打分，极短或高字节占比异常的遗留文本文件仍可能误判编码，此时可在预览对话框手动切换保存编码（建议转 UTF-8）；确实无法识别为文本的二进制文件只读预览、不提供编辑。文本内容搜索（3.3.0）仍仅覆盖白名单扩展名内 ≤ 2 MiB 的合法 UTF-8 文本，跳过含 NUL 或非 UTF-8 的条目
+- 文本编码探测（3.3.2）依赖字节级往返校验与汉字/假名分布打分，极短或高字节占比异常的遗留文本文件仍可能误判编码，此时可在预览对话框手动切换保存编码（建议转 UTF-8）；确实无法识别为文本的二进制文件只读预览、不提供编辑。文本内容搜索（3.3.0）覆盖白名单扩展名内 ≤ 2 MiB 的合法 UTF-8 与 UTF-16（BOM）文本（3.3.3 起支持 UTF-16），跳过含 NUL 或非 UTF-8 无 BOM 的条目（GBK/Big5 等遗留编码搜索仍不支持，属文档化限制）
 - 加密 Office 文档的 Agile `spinCount` 上限为 10 万（Office 默认值）：声称更高迭代参数的文档（含恶意构造）将被按参数异常拒绝预览
 - 加密 Office 预览支持 Office 2007 的 Standard Encryption 与 Office 2010+ 的 Agile Encryption（AES 系列；RC4 加密与 .pptx 不支持预览，2.7.0 起移除 pptx）。文档口令经 IPC 传输（与保险柜主密码同一信任模型），解密纯内存进行、用后即清零
 - 碎片整理：单分区走紧凑整理（物理文件直接缩小）；多分区采用「保守整理」—— 仅重写活跃分区、不截断文件（其他分区数据位置未知），旧数据区以 DoD 7-pass 逻辑擦除。删除后自动整理（2.7.0）同样仅单分区启用（多分区整理无空间收益，保持手动）。
@@ -382,7 +382,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 ### 5.3 共享安全原子写与配置容器
 
 - `desktop/src/secure_fs.rs::write_atomic` 是配置、单实例配置与随机密钥文件的统一写入入口：随机临时名 + `create_new` + 不跟随符号链接 / 重解析点 + Windows 句柄级硬链接校验 + Unix 0600 + `fsync` + 原子 rename + 失败清理。
-- 设置以 LYCFG 容器落盘（`desktop/src/config_codec.rs`：DPAPI / HMAC 两模式，防篡改；旧明文配置启动时自动迁移），包含 `wipe_source_after_import` 等设置项，不含密码、路径或保险柜历史。
+- 设置以 LYCFG 容器落盘（`desktop/src/config_codec.rs`：DPAPI / HMAC 两模式，防篡改），包含 `wipe_source_after_import` 等设置项，不含密码、路径或保险柜历史。**3.3.3（H-01）起旧版明文一律拒绝采用并回退安全默认值** —— 旧实现会把无魔数明文解析后用正确密钥重签成合法容器（等于替攻击者持久化植入的危险配置）；确有 3.2.0 之前明文配置需保留时，在解锁态下于设置界面重新启用持久化即可（应用用容器格式重写）。
 
 ### 5.4 平台加固与系统事件
 
@@ -409,9 +409,12 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 | `open_vault` | 打开并认证保险柜 |
 | `close_vault` | 关闭当前保险柜 |
 | `list_folder` | 列出目录内容 |
-| `import_files_batch` | 批量导入（单次索引加密落盘，返回 `{ok, fail}`，失败项不中断整体） |
-| `import_folder` | 递归导入文件夹 |
-| `import_dropped_paths` | 拖放导入（自动判断文件/文件夹） |
+| `import_files_batch` | 批量导入（单次索引加密落盘，返回 `{ok, fail, skippedConflicts}`，失败项不中断整体；`conflictAction` / `overwriteToken` 控制重复项覆盖/跳过） |
+| `import_folder` | 递归导入文件夹（同上支持重复项覆盖/跳过） |
+| `import_dropped_paths` | 拖放导入（自动判断文件/文件夹，同上支持重复项覆盖/跳过） |
+| `check_import_conflicts` | 导入前预检重复文件冲突，返回 `{conflicts, overwriteToken}`（一次性覆盖确认令牌，绑定源路径与冲突目标；预检不消费对话框/拖放令牌） |
+| `begin_drag_export` | 3.3.3（H-04）：拖出前的**原生**授权确认框（不经过 WebView），签发绑定本次拖出范围的短时一次性令牌（会话内确认一次后不再重复弹窗） |
+| `start_extract_drag` | Windows 原生拖出：将选中文件/文件夹解密到 `%LOCALAPPDATA%\LynVault\drag-<pid>-<128bit随机>` 私有临时目录后经 `IDataObject(CF_HDROP)` + `DoDragDrop` 交给系统拖放；目标程序读取完成（独占打开轮询，上限 30s）后用 `wipe::dod_erase`（不跟随链接/联接点 + 硬链接数校验）逐文件 7-pass 擦除；在途目录登记进清扫表，启动 / 关柜 / 锁柜统一清扫遗留；非 Windows 返回不支持提示 |
 | `extract_files` | 批量提取文件（返回 `{ok, fail}`，失败数不再被静默丢弃，2.7.1） |
 | `extract_all_files` | **提取全部**文件到指定父目录（自动创建保险柜同名子文件夹，单次索引加载 O(n)） |
 | `check_extract_all_dest` | 预检目标子文件夹是否已存在 |
@@ -455,7 +458,7 @@ LynVault 采用纵深防御设计，兼顾**机密性**、**完整性**和**抗�
 ## 7. 项目结构与源码地图
 
 ```
-LynVault 3.3.2/
+LynVault 3.3.3/
 ├── Cargo.toml                 # Workspace 根配置（3.2.0：[patch.crates-io] 指向 vendor/glib）
 ├── Cargo.lock
 ├── rust-toolchain.toml        # 工具链钉死（与 CI 一致，可复现构建）
@@ -527,7 +530,7 @@ LynVault 3.3.2/
 │           ├── fixtures/      # 3.0.0：v4/v5 兼容夹具（格式回归守卫）
 │           └── vault_integration.rs  # 集成测试（75 项；另有 lib 单元测试 44 项）
 └── ui/                        # 前端界面（vanilla JS，无构建步骤；编译期嵌入二进制）
-    ├── index.html             # 主界面（版本号与状态栏显示 3.3.2）
+    ├── index.html             # 主界面（版本号与状态栏显示 3.3.3）
     ├── styles.css             # 样式（五主题渐变）
     ├── smoke-check.js         # 前端脚本静态自检
     ├── tauri-shim.js          # 3.3.0：window.__TAURI__ 兼容层（core.invoke / event / window / dialog / opener）
@@ -556,7 +559,7 @@ LynVault 3.3.2/
 
 ### 9.1 GitHub Actions 自动发布
 
-`.github/workflows/release.yml` 在推送 `v*` tag（例如 `v3.3.2`）时并行构建六份发布产物与 `SHA256SUMS` 并自动上传到对应 GitHub Release：`LynVault-<版本>-win64.exe`、`LynVault-<版本>-win32.exe`、`LynVault-<版本>-win-portable.zip`（双 exe + LICENSE + README）、`LynVault_<版本>_amd64.deb`、`LynVault-<版本>-1.x86_64.rpm`、`LynVault_<版本>_linux-amd64.tar.gz`（二进制 + LICENSE + README）。也可在仓库 Actions 页手动触发「Release」（`workflow_dispatch`，仅产出 workflow artifact，不创建 Release）。版本号统一读自 `desktop/Cargo.toml`，工具链与 CI 同为 `1.96.0`，构建带 `--locked`；Linux 侧系统依赖由 `ubuntu-latest` 上的 apt 安装，**无需本地 WSL / Docker**；Release 正文从 `updates.md` 中精确匹配 `## <版本号>` 章节提取。
+`.github/workflows/release.yml` 在推送 `v*` tag（例如 `v3.3.3`）时并行构建六份发布产物与 `SHA256SUMS` 并自动上传到对应 GitHub Release：`LynVault-<版本>-win64.exe`、`LynVault-<版本>-win32.exe`、`LynVault-<版本>-win-portable.zip`（双 exe + LICENSE + README）、`LynVault_<版本>_amd64.deb`、`LynVault-<版本>-1.x86_64.rpm`、`LynVault_<版本>_linux-amd64.tar.gz`（二进制 + LICENSE + README）。也可在仓库 Actions 页手动触发「Release」（`workflow_dispatch`，仅产出 workflow artifact，不创建 Release）。版本号统一读自 `desktop/Cargo.toml`，工具链与 CI 同为 `1.96.0`，构建带 `--locked`；Linux 侧系统依赖由 `ubuntu-latest` 上的 apt 安装，**无需本地 WSL / Docker**；Release 正文从 `updates.md` 中精确匹配 `## <版本号>` 章节提取。
 
 ### 9.2 Windows
 

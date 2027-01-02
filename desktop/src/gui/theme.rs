@@ -406,7 +406,10 @@ pub fn vault_row(ui: &mut Ui, name: &str, meta: &str) -> Response {
     resp
 }
 
-/// 按可用宽度截断文本并补「…」
+/// 按可用宽度截断文本并补「…」。
+/// 3.3.3（L-25 修复）：O(n²) 逐字符 pop + 每次重新排版改为**二分查找**最大
+/// 可容纳字符数（约 log2(n) 次排版）—— 超长文件名 / 路径的每帧渲染开销
+/// 从字符数 × 全文排版降为对数级。
 pub fn ellipsis(ui: &Ui, text: &str, size: f32, max_width: f32) -> std::sync::Arc<egui::Galley> {
     let font = FontId::proportional(size);
     let full = ui
@@ -415,16 +418,28 @@ pub fn ellipsis(ui: &Ui, text: &str, size: f32, max_width: f32) -> std::sync::Ar
     if full.size().x <= max_width {
         return full;
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let candidate: String = chars.iter().collect::<String>() + "…";
+    let chars: Vec<char> = text.chars().collect();
+    // 二分：最大 keep 使 layout(chars[..keep] + "…") 宽度 ≤ max_width
+    let mut lo = 0usize; // 不可行（keep=0 时仅 "…"，仍超宽则走兜底）
+    let mut hi = chars.len();
+    let mut best_galley: Option<std::sync::Arc<egui::Galley>> = None;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate: String = chars[..mid].iter().collect::<String>() + "…";
         let g = ui.painter().layout_no_wrap(candidate, font.clone(), INK);
         if g.size().x <= max_width {
-            return g;
+            best_galley = Some(g);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
         }
     }
-    ui.painter().layout_no_wrap("…".to_owned(), font, INK)
+    match best_galley {
+        Some(g) => g,
+        None => ui.painter().layout_no_wrap("…".to_owned(), font, INK),
+    }
 }
 
 /// 按扩展名/文件夹取图标（与 app.js getIcon 同一张表）

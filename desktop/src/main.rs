@@ -1,6 +1,10 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// 3.3.3：windows::core::implement! 宏生成的代码在 crate 根查找 windows_core
+#[cfg(windows)]
+extern crate windows_core;
+
 mod assets;
 mod bridge;
 // 2.8.0：剪贴板保护 —— 模块本身跨平台（start/stop 在非 Windows 为空实现）
@@ -14,6 +18,9 @@ mod file_assoc;
 // 主窗口创建全部降级重试失败后自动切换（见 main 的 created 分支）
 mod gui;
 mod image_safety;
+// 3.3.3：Windows 原生拖出（CF_HDROP / DoDragDrop）
+#[cfg(windows)]
+mod drag_out;
 // 3.2.0：平台能力薄层（防截屏 / MessageBox / ShellExecuteW / 已知目录）
 mod platform;
 mod secure_fs;
@@ -30,7 +37,7 @@ mod text_codec;
 
 use std::borrow::Cow;
 use std::fs::OpenOptions;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
@@ -177,7 +184,17 @@ fn rotate_and_write_inner(f: &mut std::fs::File, line: &str) {
 /// `%TEMP%\LynVault.log`）。
 #[cfg(windows)]
 fn secure_log_dir(dir: &std::path::Path) -> bool {
-    std::fs::create_dir_all(dir).is_ok()
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    // 3.3.3（L-20 修复）：拒绝目录联接 / 重解析点 —— TEMP 被重定向到共享
+    // 可写目录时，目录可被预置 junction 重定向日志落点（与 Unix 分支的
+    // 严格 symlink_metadata 校验对齐）
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    std::fs::symlink_metadata(dir)
+        .map(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        .unwrap_or(false)
 }
 
 #[cfg(not(windows))]
@@ -274,18 +291,38 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// 不再直接用 %LOCALAPPDATA%\<bundle identifier>（该目录被残留进程持有句柄 /
 /// 处于删除挂起态时无法恢复），改为 %LOCALAPPDATA%\LynVault\WebView2Data；
 /// 不可用时回退临时目录。两个目录都创建失败时返回空表（使用系统默认位置）。
+/// 3.3.3（L-20 修复）：候选目录必须通过「非链接 / 非重解析点」属性校验。
 fn webview2_data_dir_candidates() -> Vec<std::path::PathBuf> {
+    fn dir_usable(dir: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            std::fs::symlink_metadata(dir)
+                .map(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                .unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::symlink_metadata(dir)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        }
+    }
     let mut dirs = Vec::new();
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         let dir = std::path::PathBuf::from(base)
             .join("LynVault")
             .join("WebView2Data");
-        if std::fs::create_dir_all(&dir).is_ok() {
+        if std::fs::create_dir_all(&dir).is_ok() && dir_usable(&dir) {
             dirs.push(dir);
         }
     }
     let fallback = std::env::temp_dir().join("LynVault").join("WebView2Data");
-    if std::fs::create_dir_all(&fallback).is_ok() && !dirs.contains(&fallback) {
+    if std::fs::create_dir_all(&fallback).is_ok()
+        && dir_usable(&fallback)
+        && !dirs.contains(&fallback)
+    {
         dirs.push(fallback);
     }
     dirs
@@ -297,9 +334,15 @@ fn webview2_data_dir_candidates() -> Vec<std::path::PathBuf> {
 /// 的 intensive throttling 下定时器可被拖延数分钟）或渲染进程挂起/崩溃期间，
 /// 保险柜保持解锁。本线程每 5 秒检查一次**系统级**空闲时间
 ///（GetLastInputInfo：任何键鼠输入都会重置），超过设置的 autolock_minutes 且
-/// 保险柜处于打开状态时，执行与锁屏相同的关闭流程（system_lock_vault）。
+/// 保险柜处于打开状态时执行锁定流程。
 ///
 /// 3.2.0：不再持有 AppHandle —— 只持有共享 AppState 与 bridge 事件队列。
+/// 3.3.3（M-06 修复）：
+/// - 读 `settings::load_effective()`（磁盘配置优先、否则进程内会话设置）——
+///   旧实现读 load_active()，未启用持久化时用户在设置里改的自动锁时长不生效；
+/// - 到点先向前端发 `auto-lock-requested` 事件，让前端执行「保存脏编辑 →
+///   成功再关柜」流程；8 秒未响应（卡死/最小化挂起）才由后端强制关柜兜底 ——
+///   旧实现直接关柜，带未保存内容的编辑框被前端直接销毁。
 #[cfg(windows)]
 fn idle_lock_watchdog(state: Arc<commands::AppState>) {
     loop {
@@ -307,16 +350,19 @@ fn idle_lock_watchdog(state: Arc<commands::AppState>) {
         if !state.vault_open() {
             continue;
         }
-        let minutes = settings::load_active()
-            .map(|(_, s)| s.autolock_minutes)
-            .unwrap_or(2);
+        let minutes = settings::load_effective().autolock_minutes;
         if minutes == 0 {
             continue; // 用户显式禁用自动锁定
         }
         let idle_ms = platform::last_input_idle_ms();
         if idle_ms >= minutes as u64 * 60 * 1000 {
-            // 与锁屏同一关闭流程：关柜 + 停剪贴板保护 + 通知前端回启动弹窗
-            let _ = commands::system_lock_vault(&state);
+            // 1. 先让前端走「保存脏编辑 → 关柜」流程（前端 autoLockVault 同款）
+            let _ = bridge::emit("auto-lock-requested", ());
+            // 2. 8 秒兜底：前端仍未关柜（卡死 / 挂起）→ 强制执行系统锁定流程
+            std::thread::sleep(std::time::Duration::from_secs(8));
+            if state.vault_open() {
+                let _ = commands::system_lock_vault(&state);
+            }
         }
     }
 }
@@ -369,6 +415,82 @@ fn handle_drag_drop(event: wry::DragDropEvent) -> bool {
     true
 }
 
+/// 3.3.3（M-14 修复）：媒体协议专用**有界**工作线程池 —— 旧实现每个媒体
+/// Range/流请求裸 `thread::spawn`，既绕过 bridge 的 MAX_IPC_WORKERS=32 上限，
+/// 也不受 MEDIA_INFLIGHT=4 在线程创建前拦截；线程创建失败时 responder 被按值
+/// drop，wry 的 deferral 永不 Complete，请求永久挂起。现在 4 个长期复用的
+/// worker + 有界队列：满队列立即回 429，执行 panic 也保证回执错误响应。
+struct MediaJob {
+    state: Arc<commands::AppState>,
+    request: http::Request<Vec<u8>>,
+    responder: wry::RequestAsyncResponder,
+}
+
+static MEDIA_POOL: OnceLock<MediaPool> = OnceLock::new();
+
+struct MediaPool {
+    tx: std::sync::mpsc::SyncSender<MediaJob>,
+}
+
+const MEDIA_POOL_WORKERS: usize = 4;
+const MEDIA_POOL_QUEUE: usize = 32;
+
+fn media_pool(state: Arc<commands::AppState>) -> &'static MediaPool {
+    MEDIA_POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<MediaJob>(MEDIA_POOL_QUEUE);
+        let rx = Arc::new(Mutex::new(rx));
+        for i in 0..MEDIA_POOL_WORKERS {
+            let rx = rx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("media-stream-{}", i))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = match rx.lock() {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(job) => {
+                            let MediaJob {
+                                state,
+                                request,
+                                responder,
+                            } = job;
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    commands::media::media_stream_response(&state, &request)
+                                }));
+                            match result {
+                                Ok(resp) => responder.respond(resp),
+                                Err(_) => {
+                                    log::error!("媒体流处理 panic（已捕获并回执错误响应）");
+                                    responder.respond(media_error_response(500, "media error"));
+                                }
+                            }
+                        }
+                        Err(_) => return, // 发送端全部关闭：worker 退出
+                    }
+                });
+            if let Err(e) = spawned {
+                log::warn!("媒体流 worker {} 创建失败: {}", i, e);
+            }
+        }
+        let _ = state; // 池创建时不需要会话状态；任务自带 state
+        MediaPool { tx }
+    })
+}
+
+/// 媒体协议错误响应（队列满 / worker 失败时回执，保证 deferral 释放）
+fn media_error_response(code: u16, msg: &str) -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(code)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .body(msg.as_bytes().to_vec())
+        .unwrap_or_else(|_| http::Response::new(b"media error".to_vec()))
+}
+
 /// 创建 wry WebView（内嵌 UI 自定义协议 + 媒体流式异步协议 + IPC）。
 fn create_webview(
     window: &Window,
@@ -378,7 +500,7 @@ fn create_webview(
 ) -> Result<WebView, String> {
     let mut web_context = WebContext::new(data_dir.map(|p| p.to_path_buf()));
     let ipc_state = state.clone();
-    let media_state = state;
+    let pool_state = state.clone();
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         // 自定义协议名 lynvault；Windows 下 wry 将其映射为
         // http://lynvault.localhost/...，与 assets::navigation_allowed 一致
@@ -390,15 +512,22 @@ fn create_webview(
         .with_asynchronous_custom_protocol(
             "lynvault-media".into(),
             move |_id, request, responder| {
-                let st = media_state.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("media-stream".into())
-                    .spawn(move || {
-                        let resp = commands::media::media_stream_response(&st, &request);
-                        responder.respond(resp);
-                    });
-                if let Err(e) = spawned {
-                    log::warn!("媒体流处理线程创建失败: {}", e);
+                // 3.3.3（M-14）：投递到有界线程池；满队列立即回 429（保证
+                // deferral Complete），绝不丢弃 responder 造成请求永久挂起
+                let pool = media_pool(pool_state.clone());
+                let job = MediaJob {
+                    state: pool_state.clone(),
+                    request,
+                    responder,
+                };
+                if let Err(e) = pool.tx.try_send(job) {
+                    // 满队列 / 池不可用：取回 job 回执 429，保证 deferral 释放
+                    log::warn!("媒体流队列不可用，回执 429");
+                    let job = match e {
+                        std::sync::mpsc::TrySendError::Full(j) => j,
+                        std::sync::mpsc::TrySendError::Disconnected(j) => j,
+                    };
+                    job.responder.respond(media_error_response(429, "busy"));
                 }
             },
         )
@@ -488,12 +617,14 @@ fn focus_main_window(window: &Window) {
 }
 
 /// 执行窗口动作；返回 true 表示应退出事件循环。
+#[allow(clippy::too_many_arguments, unused_variables)]
 fn handle_window_op(
     window: &Window,
     webview: &WebView,
     state: &Arc<commands::AppState>,
     id: u64,
     op: bridge::WindowOp,
+    close_deadline: &Mutex<Option<std::time::Instant>>,
 ) -> bool {
     use bridge::WindowOp;
     match op {
@@ -511,14 +642,15 @@ fn handle_window_op(
         }
         WindowOp::Close => {
             bridge::respond(id, Ok(serde_json::Value::Null));
-            let _ = webview.evaluate_script(
-                "window.__LYNV__ && window.__LYNV__.onCloseRequested && window.__LYNV__.onCloseRequested()",
-            );
-            // 3.3.0（V-01）：退出前安全关柜（落盘索引/审计、清剪贴板；幂等）
-            if let Err(e) = commands::system_lock_vault(state) {
-                log::warn!("关闭窗口前安全关柜失败（仍将退出）: {}", e);
+            // 3.3.3（L-26 / M-06 修复）：`__LYNV__.onCloseRequested` 是从未在
+            // 前端定义的死钩子（静默 no-op，误导读者以为关窗前有前端清理）——
+            // 已删除。改为发 `close-requested` 事件让前端执行「保存脏编辑 →
+            // 关柜」流程，事件循环 3 秒兜底后强制关柜退出。
+            let _ = bridge::emit("close-requested", ());
+            if let Ok(mut d) = close_deadline.lock() {
+                *d = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
             }
-            return true;
+            return false; // 不立即退出：给前端保存脏编辑的窗口期
         }
         WindowOp::Center => {
             center_window(window);
@@ -695,9 +827,17 @@ fn main() {
         );
         // 3.1.0：主界面彻底无法启动时自动切换到不依赖 WebView 的备用 GUI，
         // 用户仍可完成开柜 / 浏览 / 导入 / 提取 / 预览 / 编辑全链路。
-        // 降级路径不注册 GUI 转发通道（该进程仍持有主界面的单实例通道）
-        let (_tx, dummy_rx) = std::sync::mpsc::channel();
-        if let Err(e) = gui::run(launch_vault, dummy_rx) {
+        // 3.3.3（M-22 修复）：降级分支与显式 --gui 分支共用同一套单实例初始化
+        // —— 旧实现传入 dummy_rx 且从不 spawn server_loop：本进程已绑定
+        // si.json 端口但无人 accept，第二实例握手读超时后降级为普通启动，
+        // 直接产出第二个完整实例（UI 重叠 / 配置互踩）。
+        let forward_rx = single_instance::init_gui_forward_channel();
+        std::thread::Builder::new()
+            .name("single-instance".into())
+            .spawn(single_instance::server_loop)
+            .map_err(|e| log::warn!("备用界面单实例监听线程启动失败: {:?}", e))
+            .ok();
+        if let Err(e) = gui::run(launch_vault, forward_rx) {
             log::error!("备用界面异常退出: {}", e);
             platform::fatal_startup_error("LynVault 备用界面", &format!("备用界面异常退出：{}", e));
         }
@@ -746,21 +886,37 @@ fn main() {
             .map_err(|e| log::warn!(".lyt 文件关联注册线程启动失败: {}", e))
             .ok();
     }
-    // 事件循环：所有 UI / JS 交互都在此线程执行（WebView::evaluate_script
-    // 由事件循环统一派发，工作线程只投递 UiEvent）
+    // 3.3.3（M-06）：关窗宽限期 —— 前端收到 `close-requested` 后保存脏编辑并
+    // 调 close_vault，3 秒后端兜底强制关柜退出（前端卡死 / 挂起也不丢数据）。
+    let close_deadline: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+    let close_deadline_loop = close_deadline.clone();
     event_loop.run(move |event, _event_loop_target, control_flow| {
         *control_flow = ControlFlow::Wait;
+        // 关窗宽限期检查：到点兜底强制关柜退出
+        if let Ok(d) = close_deadline_loop.lock() {
+            if let Some(deadline) = *d {
+                if std::time::Instant::now() >= deadline {
+                    drop(d);
+                    if let Err(e) = commands::system_lock_vault(&state) {
+                        log::warn!("关窗兜底安全关柜失败（仍将退出）: {}", e);
+                    }
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
+                *control_flow = ControlFlow::WaitUntil(deadline);
+            }
+        }
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // 3.3.0（V-01）：OS 关闭（Alt+F4 / 任务栏关闭）与按钮关闭同一收尾：
-                // 关柜落盘索引 / 审计并清空剪贴板，再退出事件循环
-                if let Err(e) = commands::system_lock_vault(&state) {
-                    log::warn!("系统关闭请求前安全关柜失败（仍将退出）: {}", e);
+                // 3.3.0（V-01）：OS 关闭（Alt+F4 / 任务栏关闭）与按钮关闭同一收尾。
+                // 3.3.3（M-06）：先让前端保存脏编辑，3 秒兜底强制关柜退出。
+                let _ = bridge::emit("close-requested", ());
+                if let Ok(mut d) = close_deadline_loop.lock() {
+                    *d = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
                 }
-                *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(ui) => match ui {
                 bridge::UiEvent::Respond { id, result } => {
@@ -770,7 +926,7 @@ fn main() {
                     let _ = webview.evaluate_script(&bridge::emit_script(&event, &payload));
                 }
                 bridge::UiEvent::Window { id, op } => {
-                    if handle_window_op(&window, &webview, &state, id, op) {
+                    if handle_window_op(&window, &webview, &state, id, op, &close_deadline_loop) {
                         *control_flow = ControlFlow::Exit;
                     }
                 }

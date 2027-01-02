@@ -18,13 +18,37 @@ pub(crate) fn limited_reader(data: &[u8]) -> std::io::Result<image::ImageReader<
     Ok(reader)
 }
 
-/// 主界面在把原始图片交给 WebView 前先在后端验证；解码结果立即释放。
+/// 完整解码验证（3.3.3 M-19 起主界面预检改走 `validate_header`；本函数保留
+/// 给单测与需要强验证的内部场景）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate(data: &[u8]) -> Result<(), String> {
     limited_reader(data)
         .map_err(|e| format!("图片格式识别失败: {}", e))?
         .decode()
         .map(|_| ())
         .map_err(|e| format!("图片超出安全尺寸或内容无效: {}", e))
+}
+
+/// 3.3.3（M-19）：仅读取头部尺寸的快速预检 ——
+/// - 拒绝超大像素声明（8192×8192 上限）；
+/// - 按 RGBA 分配量估算拒绝（主界面不完整解码，避免双倍解码 CPU 与瞬时内存；
+///   GUI 侧用 `limited_reader` 让 `image` 的 limits 在解码时强制执行同一预算）。
+pub(crate) fn validate_header(data: &[u8]) -> Result<(), String> {
+    let (w, h) = limited_reader(data)
+        .map_err(|e| format!("图片格式识别失败: {}", e))?
+        .into_dimensions()
+        .map_err(|e| format!("图片超出安全尺寸或内容无效: {}", e))?;
+    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return Err(format!(
+            "图片尺寸 {}x{} 超出安全上限 {}x{}",
+            w, h, MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION
+        ));
+    }
+    let alloc = (w as u64) * (h as u64) * 4;
+    if alloc > MAX_IMAGE_DECODE_BYTES {
+        return Err("图片解码分配量超出安全预算，请提取后用系统图片查看器打开".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn is_image_path(path: &str) -> bool {

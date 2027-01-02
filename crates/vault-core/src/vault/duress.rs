@@ -183,7 +183,13 @@ impl Vault {
             self.partitions[pos].index_length = old_length;
             return Err(e);
         }
+        // 3.3.3（L-09 修复）：头部已落盘，擦除旧索引密文区段（与 save_index
+        // 同一收尾）—— 旧实现只留死区，重复设置/解除会让保险柜文件持续膨胀
         if let Some(file) = self.file.as_mut() {
+            if let Err(e) = crate::wipe::dod_overwrite_range(file, old_offset, old_length) {
+                log::warn!("擦除胁迫标记旧索引区段失败（残留为无害密文死区）: {}", e);
+            }
+            let _ = file.flush();
             let _ = file.sync_all();
         }
         // 目标分区的 cached_index 仅在 target == active 时需刷新

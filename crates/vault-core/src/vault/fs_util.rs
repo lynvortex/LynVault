@@ -604,37 +604,8 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
         safe.pop();
     }
     let upper = safe.to_uppercase();
-    // Windows 保留设备名检查：主名（去掉最后一个扩展名）匹配即视为保留。
-    // 旧实现只比对完整名，`CON.txt` 不会被加前缀，提取到 Windows 即创建失败。
-    let stem = match upper.rfind('.') {
-        Some(pos) => &upper[..pos],
-        None => upper.as_str(),
-    };
-    if matches!(
-        stem,
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    ) {
+    // Windows 保留设备名检查（3.3.3 M-20 修复：见 is_reserved_device_name）
+    if is_reserved_device_name(&upper) {
         safe.insert(0, '_');
     }
     if safe.is_empty() {
@@ -644,6 +615,26 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
     }
 }
 
+/// 3.3.3（M-20 修复）：保留设备名判定 —— 微软官方命名规范规定设备名后跟
+/// **任意多个扩展名**都映射到设备本身（`NUL.txt` 与 `NUL.tar.gz` 均等价于
+/// `NUL`）。旧实现用 `rfind('.')` 只切最后一个点：`NUL.tar.gz` 的 stem 变成
+/// `NUL.TAR` 而漏判，导入会打开串口/空设备句柄、提取会按设备名写盘（数据
+/// 进黑洞）。改为取**第一个点**之前的主名（先剔除尾部点/空格），并补充
+/// `CONIN$` / `CONOUT$` / `CLOCK$`。
+fn is_reserved_device_name(name_upper: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "CONIN$",
+        "CONOUT$", "CLOCK$",
+    ];
+    let trimmed = name_upper.trim_end_matches(['.', ' ']);
+    let stem = match trimmed.find('.') {
+        Some(p) => &trimmed[..p],
+        None => trimmed,
+    };
+    RESERVED.contains(&stem)
+}
+
 /// Windows：源文件名为保留设备名（CON/NUL/COM1… 及其带扩展名形式）时，
 /// 普通 Win32 路径的打开请求会被路径归一化重写到设备本身 —— 读到的是
 /// 控制台/空设备（表现为「函数不正确」错误或读取挂起），而非磁盘上的真实
@@ -651,39 +642,40 @@ pub(crate) fn sanitize_filename(name: &str) -> String {
 /// （`\\?\`）路径打开以禁用重写；其余文件维持原路径不变。
 #[cfg(windows)]
 pub(crate) fn open_import_source(src_path: &Path) -> std::io::Result<File> {
-    const RESERVED_STEMS: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
     let is_reserved = src_path
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| {
-            let upper = n.to_uppercase();
-            let stem = match upper.rfind('.') {
-                Some(p) => &upper[..p],
-                None => upper.as_str(),
-            };
-            RESERVED_STEMS.contains(&stem)
-        });
+        .is_some_and(|n| is_reserved_device_name(&n.to_uppercase()));
     if !is_reserved {
         return File::open(src_path);
     }
-    let as_str = match src_path.as_os_str().to_str() {
-        Some(s) if src_path.is_absolute() && !s.starts_with(r"\\?\") => s,
-        _ => return File::open(src_path),
+    // 保留设备名：必须用 verbatim（\\?\）路径打开禁用设备重写。
+    // 3.3.3（M-20 修复）：相对路径先补全为绝对路径；verbatim 打开失败
+    // **直接报错** —— 旧实现回退普通打开，`COM1.foo.bar` 等漏判/回退场景会
+    // 被路径归一化重定向到串口设备（读取可能无限期阻塞并全程持有保险柜锁）
+    // 或空设备（把普通文件当 0 字节空文件导入）。
+    let abs: std::path::PathBuf = if src_path.is_absolute() {
+        src_path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(src_path)
     };
+    let as_str = abs
+        .as_os_str()
+        .to_str()
+        .filter(|s| !s.starts_with(r"\\?\"))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "保留设备名路径无法构造 verbatim 形式，已拒绝导入",
+            )
+        })?;
     // 本地绝对路径 → \\?\C:\...；UNC → \\?\UNC\server\share\...
     let verbatim = if let Some(rest) = as_str.strip_prefix(r"\\") {
         format!(r"\\?\UNC\{}", rest)
     } else {
         format!(r"\\?\{}", as_str)
     };
-    match File::open(Path::new(&verbatim)) {
-        Ok(f) => Ok(f),
-        // verbatim 打开失败（非常规路径形式等）→ 退回普通打开，保持原错误语义
-        Err(_) => File::open(src_path),
-    }
+    File::open(Path::new(&verbatim))
 }
 
 #[cfg(not(windows))]

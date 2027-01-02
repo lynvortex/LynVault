@@ -2692,3 +2692,128 @@ fn delete_nonexistent_folder_returns_error() {
         assert!(im.remove_folder("/no-such-folder").is_err());
     }
 }
+
+// ───────────────── 3.3.3：重复文件冲突检测 / 跳过 / 覆盖 ─────────────────
+
+#[test]
+fn import_conflict_detect_skip_and_overwrite() {
+    use vault_core::ImportConflictPolicy;
+
+    let dir = tempdir("conflict-policy");
+    let (mut v, path) = new_vault(&dir);
+
+    let a_v1 = write_src(&dir, "a.txt", b"version-1-aaaa")
+        .to_string_lossy()
+        .into_owned();
+    let b = write_src(&dir, "b.txt", b"unique-b")
+        .to_string_lossy()
+        .into_owned();
+    let a_v2 = write_src(&dir, "a_v2.txt", b"version-2-bbbbbbbb")
+        .to_string_lossy()
+        .into_owned();
+
+    let r = v
+        .import_files_batch_report_with_policy(
+            &[a_v1.clone(), b.clone()],
+            "/",
+            None,
+            None,
+            ImportConflictPolicy::Reject,
+        )
+        .unwrap();
+    assert_eq!((r.ok, r.fail, r.skipped_conflicts), (2, 0, 0));
+    let old_offset = v.load_index().unwrap().files.get("/a.txt").unwrap().offset;
+
+    // 预检：用同名源文件（a_v2.txt 重命名为 a.txt 的导入目标）检测冲突
+    let dup_dir = dir.join("dup");
+    fs::create_dir_all(&dup_dir).unwrap();
+    let dup_a = write_src(&dup_dir, "a.txt", b"version-2-bbbbbbbb")
+        .to_string_lossy()
+        .into_owned();
+    let conflicts = v
+        .import_files_conflicts(&[dup_a.clone(), a_v2.clone()], "/")
+        .unwrap();
+    assert_eq!(conflicts, vec!["/a.txt".to_string()]);
+    assert_ne!(conflicts, vec!["/b.txt".to_string()]);
+
+    // Skip：冲突项跳过，其余正常导入
+    let r = v
+        .import_files_batch_report_with_policy(
+            &[dup_a.clone(), a_v2.clone()],
+            "/",
+            None,
+            None,
+            ImportConflictPolicy::Skip,
+        )
+        .unwrap();
+    assert_eq!((r.ok, r.fail, r.skipped_conflicts), (1, 0, 1));
+    assert_eq!(r.imported, vec![a_v2.clone()]);
+
+    // Overwrite：替换内容 + 更新大小 + 索引指向新密文偏移
+    let r = v
+        .import_files_batch_report_with_policy(
+            std::slice::from_ref(&dup_a),
+            "/",
+            None,
+            None,
+            ImportConflictPolicy::Overwrite,
+        )
+        .unwrap();
+    assert_eq!((r.ok, r.fail, r.skipped_conflicts), (1, 0, 0));
+    let idx = v.load_index().unwrap();
+    let meta = idx.files.get("/a.txt").expect("覆盖后条目仍存在");
+    assert_eq!(meta.size, 18);
+    assert!(meta.offset > old_offset, "新密文应追加在旧密文之后");
+    let out = dir.join("out");
+    v.extract_file("/a.txt", &out, true).unwrap();
+    assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"version-2-bbbbbbbb");
+
+    // 重开验证持久化
+    drop(v);
+    let mut v2 = Vault::default();
+    v2.open_and_authenticate(&path, PWD, None, None).unwrap();
+    let out2 = dir.join("out2");
+    v2.extract_file("/a.txt", &out2, true).unwrap();
+    assert_eq!(fs::read(out2.join("a.txt")).unwrap(), b"version-2-bbbbbbbb");
+}
+
+#[test]
+fn folder_import_conflicts_and_overwrite() {
+    use vault_core::ImportConflictPolicy;
+
+    let dir = tempdir("folder-conflict");
+    let (mut v, _path) = new_vault(&dir);
+
+    let src1 = dir.join("pack");
+    write_src(&src1, "one.txt", b"old-one");
+    write_src(&src1, "two.txt", b"keep-two");
+    v.import_folder_report(&src1, "/", None).unwrap();
+
+    // 同名源文件夹 pack（放在不同父目录下），导入到 "/" 后目标为 /pack/...
+    let src2 = dir.join("incoming/pack");
+    fs::create_dir_all(&src2).unwrap();
+    fs::write(src2.join("one.txt"), b"new-one-longer").unwrap();
+    fs::write(src2.join("three.txt"), b"new-three").unwrap();
+
+    let conflicts = v.import_folder_conflicts(&src2, "/").unwrap();
+    assert_eq!(conflicts, vec!["/pack/one.txt".to_string()]);
+
+    let r = v
+        .import_folder_report_with_policy(&src2, "/", None, ImportConflictPolicy::Skip)
+        .unwrap();
+    assert_eq!((r.ok, r.skipped_conflicts), (1, 1));
+
+    let r = v
+        .import_folder_report_with_policy(&src2, "/", None, ImportConflictPolicy::Overwrite)
+        .unwrap();
+    assert_eq!((r.ok, r.skipped_conflicts), (2, 0));
+    let out = dir.join("out");
+    v.extract_files_batch(&["/pack".into()], &out, None, None)
+        .unwrap();
+    assert_eq!(
+        fs::read(out.join("pack/one.txt")).unwrap(),
+        b"new-one-longer"
+    );
+    assert_eq!(fs::read(out.join("pack/two.txt")).unwrap(), b"keep-two");
+    assert_eq!(fs::read(out.join("pack/three.txt")).unwrap(), b"new-three");
+}

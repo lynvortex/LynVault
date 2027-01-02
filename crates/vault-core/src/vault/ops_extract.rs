@@ -98,9 +98,10 @@ impl Vault {
         dest_folder: &Path,
         overwrite: bool,
     ) -> Result<(), VaultError> {
-        // 单次 load_index：获取文件名、密文位置、冻结的 AAD 标识与块布局
+        // 3.3.3（L-21）：只读借用内存索引缓存（旧实现 load_index 深拷贝整个
+        // 索引只为读一条文件元数据）
         let (file_name, offset, length, aad_tag, layout) = {
-            let index = self.load_index()?;
+            let index = self.cached_index.as_ref().ok_or(VaultError::NotOpen)?;
             let meta = index
                 .files
                 .get(vpath)
@@ -193,54 +194,87 @@ impl Vault {
         // Chunked 打开后分块流式写入（恒定内存；中途解密失败会留下部分写入的
         // 目标文件 —— 与磁盘满等写失败的既有语义一致）。
         #[cfg(unix)]
-        fn open_dest(dest_path: &Path, overwrite: bool) -> std::io::Result<std::fs::File> {
+        fn open_dest_nofollow(dest_path: &Path) -> std::io::Result<std::fs::File> {
             use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = OpenOptions::new();
-            opts.write(true).custom_flags(libc::O_NOFOLLOW);
-            if overwrite {
-                opts.create(true).truncate(true);
-            } else {
-                opts.create_new(true);
-            }
-            opts.open(dest_path)
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dest_path)
         }
         #[cfg(not(unix))]
-        fn open_dest(dest_path: &Path, overwrite: bool) -> std::io::Result<std::fs::File> {
+        fn open_dest_nofollow(dest_path: &Path) -> std::io::Result<std::fs::File> {
             // FILE_FLAG_OPEN_REPARSE_POINT prevents following a final reparse point.
             use std::os::windows::fs::OpenOptionsExt;
-            let mut opts = OpenOptions::new();
-            opts.write(true).custom_flags(0x00200000 | 0x08000000);
-            if overwrite {
-                opts.create(true).truncate(true);
-            } else {
-                opts.create_new(true);
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(0x00200000 | 0x08000000)
+                .open(dest_path)
+        }
+        // 3.3.3（L-08 修复）：失败时清理刚创建的工作文件
+        fn cleanup_work_file(f: std::fs::File, work_path: &Path) {
+            #[cfg(windows)]
+            {
+                drop(f);
+                let _ = fs::remove_file(work_path);
             }
-            opts.open(dest_path)
+            #[cfg(not(windows))]
+            {
+                drop(f);
+                let _ = fs::remove_file(work_path);
+            }
         }
 
-        if matches!(layout, ChunkLayout::Legacy) {
+        // 3.3.3（L-08 修复）：覆盖模式不再原地截断 —— 旧实现 create+truncate
+        // 直接毁掉原文件（解密/写盘中途失败 = 原文件已成残骸；硬链接场景连
+        // 带破坏其他链接目标）。现在一律先写同目录随机**临时**文件，完整
+        // sync 后才替换到目标路径；工作文件与目标分离也天然消除了覆盖路径
+        // 的硬链接覆写问题（rename 只改目录项，其他硬链接指向的旧 inode
+        // 不受影响）。
+        let work_path = if overwrite {
+            let mut nonce = [0u8; 8];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+            let hex: String = nonce.iter().map(|b| format!("{:02x}", b)).collect();
+            output_dir_abs.join(format!(".lynvault-ext-{}-{}.tmp", std::process::id(), hex))
+        } else {
+            dest_path.clone()
+        };
+        let mut f = match open_dest_nofollow(&work_path) {
+            Ok(f) => f,
+            Err(_) => {
+                return Err(VaultError::Other(
+                    "目标文件已存在或路径异常（重解析点/符号链接？）".into(),
+                ));
+            }
+        };
+        // L7：打开后回验真实路径 —— open 的 NOFOLLOW/REPARSE 标志只作用于
+        // 最终文件名，不阻止中间子目录被并发进程换成指向外部的 junction；
+        // canonicalize 工作文件即可暴露被重定向的中间路径。复核失败时关闭
+        // 并删除刚创建的工作文件（旧 Chunked 分支复核失败时不清理）。
+        let recheck = match fs::canonicalize(&work_path) {
+            Ok(p) => p,
+            Err(_) => {
+                cleanup_work_file(f, &work_path);
+                return Err(VaultError::Other("目标路径无法解析".into()));
+            }
+        };
+        if !path_within(&recheck, dest_abs) {
+            cleanup_work_file(f, &work_path);
+            return Err(VaultError::Other("输出目录包含符号链接".into()));
+        }
+
+        let write_result = if matches!(layout, ChunkLayout::Legacy) {
             // ── Legacy：整段解密 → 写入（与历史行为逐字节一致）──
-            // 3.0.1（#23 修复）：明文在**所有**退出路径上零化 —— 旧实现
-            // write_all/sync_all 的 `?` 早退跳过 wipe
+            // 3.0.1（#23 修复）：明文在**所有**退出路径上零化
             let data = {
                 let file = self.file.as_mut().ok_or(VaultError::NotOpen)?;
                 let enc_key = self.enc_key.as_ref().ok_or(VaultError::NotOpen)?;
                 read_decrypt_file_data(file, enc_key, offset, length, aad)?
             };
-            let mut f = match open_dest(&dest_path, overwrite) {
-                Ok(f) => f,
-                Err(_) => {
-                    secure_wipe_vec(data);
-                    return Err(VaultError::Other(
-                        "目标文件已存在或路径异常（重解析点/符号链接？）".into(),
-                    ));
-                }
-            };
             let io_result = f.write_all(&data).and_then(|_| f.sync_all());
-            drop(f);
             secure_wipe_vec(data);
-            io_result?;
-            Ok(())
+            io_result.map_err(VaultError::Io)
         } else {
             // ── Chunked（v6）：分块流式提取 —— 明文任何时刻至多 4 MiB 在内存 ──
             let (chunk_size, chunk_count) = match layout {
@@ -250,18 +284,8 @@ impl Vault {
                 } => (*chunk_size, *chunk_count),
                 _ => unreachable!(),
             };
-            let file = self.file.as_mut().ok_or(VaultError::NotOpen)?;
-            let mut f = open_dest(&dest_path, overwrite).map_err(|_| {
-                VaultError::Other("目标文件已存在或路径异常（重解析点/符号链接？）".into())
-            })?;
-            // L7：同 Legacy 分支 —— 打开后回验中间目录未被替换为 junction
-            let recheck = fs::canonicalize(&dest_path)
-                .map_err(|_| VaultError::Other("目标路径无法解析".into()))?;
-            if !path_within(&recheck, dest_abs) {
-                return Err(VaultError::Other("输出目录包含符号链接".into()));
-            }
             let result = stream_decrypt_to_writer(
-                file,
+                self.file.as_mut().ok_or(VaultError::NotOpen)?,
                 self.enc_key.as_ref().ok_or(VaultError::NotOpen)?,
                 offset,
                 length,
@@ -272,14 +296,31 @@ impl Vault {
                 &mut f,
                 chunk_progress,
             );
-            match result {
-                Ok(()) => {
-                    f.sync_all()?;
-                    Ok(())
+            result.and_then(|_| f.sync_all().map_err(VaultError::Io))
+        };
+        if let Err(e) = write_result {
+            cleanup_work_file(f, &work_path);
+            return Err(e);
+        }
+        drop(f);
+        // 覆盖模式：工作文件完整落盘后才替换目标（rename 在 Windows 上要求
+        // 目标不存在 —— 先移除旧文件，此步之前任何失败都不伤及原文件）
+        if overwrite {
+            if let Err(e) = fs::remove_file(&dest_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    let _ = fs::remove_file(&work_path);
+                    return Err(VaultError::Other(format!(
+                        "替换目标文件失败（原文件未受影响）: {}",
+                        e
+                    )));
                 }
-                Err(e) => Err(e),
+            }
+            if let Err(e) = fs::rename(&work_path, &dest_path) {
+                let _ = fs::remove_file(&work_path);
+                return Err(VaultError::Other(format!("提取文件落位失败: {}", e)));
             }
         }
+        Ok(())
     }
 
     // ═══════════════ 文件读取 ═══════════════
@@ -492,7 +533,34 @@ impl Vault {
         let mut fail = 0usize;
         let mut errors: Vec<String> = Vec::new();
         let mut done_files = 0usize;
+        // 3.3.3（L-08 修复）：「提取全部」的输出路径大小写不敏感去重 ——
+        // sanitize_filename 剔除特殊字符后 `a:b.txt` 与 `ab.txt` 清洗结果同名，
+        // 固定 overwrite=true 的旧实现会让后者静默覆盖前者且两者都计入成功。
+        // 现在碰撞时自动追加 " (n)" 序号并如实提取。
+        let mut used_outputs: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (vpath, rel_dir, file_name, offset, length, size, aad_tag, layout) in &file_infos {
+            let rel_clean_parts: Vec<String> = rel_dir
+                .split('/')
+                .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+                .map(sanitize_filename)
+                .collect();
+            let base = sanitize_filename(file_name);
+            let (stem, ext) = match base.rsplit_once('.') {
+                Some((st, e)) if !st.is_empty() && !e.is_empty() => {
+                    (st.to_string(), format!(".{}", e))
+                }
+                _ => (base.clone(), String::new()),
+            };
+            let mut out_name = base.clone();
+            loop {
+                let key = format!("{}/{}", rel_clean_parts.join("/"), out_name).to_lowercase();
+                if used_outputs.insert(key) {
+                    break;
+                }
+                let n = used_outputs.len() + 1;
+                out_name = format!("{} ({}){}", stem, n, ext);
+            }
+            let file_name: &str = &out_name;
             let aad = aad_bytes(aad_tag.as_deref(), vpath);
             // 分块进度换算为跨文件累计：闭包捕获本文件的完成字节基数
             let wrapped;

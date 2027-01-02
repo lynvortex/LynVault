@@ -300,32 +300,73 @@ fn on_clipboard_update() {
 }
 
 /// `WM_TIMER` 尾沿：到期后若剪贴板仍属于本应用才清空。
+/// 3.3.3（M-13 修复）：`OpenClipboard` 失败不再丢失清空任务 —— 旧实现先
+/// `swap(false)` 再清空，被剪贴板历史工具/输入法短暂占用时任务被静默丢弃，
+/// 机密可无限期留在剪贴板（关柜 flush 也救不回来）。现在仅当清空真正完成
+/// 才清除 pending；失败则保留 pending 并重排 1 秒重试定时器（5 分钟预算）。
 #[cfg(windows)]
 fn on_clear_timer() {
     cancel_clear_timer();
-    if SECRET_PENDING.swap(false, Ordering::Relaxed) {
-        wipe_if_vault_clipboard();
+    if !SECRET_PENDING.load(Ordering::Relaxed) {
+        return;
     }
+    if wipe_if_vault_clipboard() {
+        SECRET_PENDING.store(false, Ordering::Relaxed);
+        CLEAR_RETRIES.store(0, Ordering::Relaxed);
+        return;
+    }
+    let n = CLEAR_RETRIES.fetch_add(1, Ordering::Relaxed);
+    if n >= CLEAR_MAX_RETRIES {
+        log::warn!("剪贴板清空任务重试超出预算，放弃本次（内容可能仍为本应用机密）");
+        SECRET_PENDING.store(false, Ordering::Relaxed);
+        return;
+    }
+    arm_clear_timer_with(CLEAR_RETRY_DELAY_MS);
 }
 
 /// 关柜/锁柜前的即时收尾：若仍有本应用内容未到期，立即清空。
+/// 3.3.3（M-13 修复）：失败不再静默吞掉任务 —— 有界短重试后仍失败则保留
+/// pending 并重排重试定时器（pending 为 false 时旧实现直接跳过，机密残留）。
 #[cfg(windows)]
 fn flush_secret() {
     cancel_clear_timer();
-    if SECRET_PENDING.swap(false, Ordering::Relaxed) {
-        wipe_if_vault_clipboard();
+    if !SECRET_PENDING.load(Ordering::Relaxed) {
+        return;
     }
+    for _ in 0..3 {
+        if wipe_if_vault_clipboard() {
+            SECRET_PENDING.store(false, Ordering::Relaxed);
+            CLEAR_RETRIES.store(0, Ordering::Relaxed);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    log::warn!("关柜剪贴板清空未完成（剪贴板被占用），已保留重试任务");
+    arm_clear_timer_with(CLEAR_RETRY_DELAY_MS);
 }
+
+/// 3.3.3（M-13）：重试预算（1 秒 × 300 ≈ 5 分钟）
+#[cfg(windows)]
+const CLEAR_MAX_RETRIES: u32 = 300;
+#[cfg(windows)]
+const CLEAR_RETRY_DELAY_MS: u32 = 1000;
+#[cfg(windows)]
+static CLEAR_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(windows)]
 fn arm_clear_timer() {
+    arm_clear_timer_with(SECRET_CLEAR_DELAY_MS);
+}
+
+#[cfg(windows)]
+fn arm_clear_timer_with(delay_ms: u32) {
     let hwnd = GUARD_HWND.load(Ordering::Relaxed);
     if hwnd != 0 {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(
                 windows::Win32::Foundation::HWND(hwnd),
                 CLEAR_TIMER_ID,
-                SECRET_CLEAR_DELAY_MS,
+                delay_ms,
                 None,
             );
         }
@@ -415,21 +456,41 @@ fn is_descendant_of(mut pid: u32, root_pid: u32) -> bool {
 }
 
 /// 仅在剪贴板仍属于本应用时清空当前剪贴板；带 2.8.2 的 S0/S1 回声序列号保护。
+/// 3.3.3（M-13 修复）：
+/// - 返回 true = 清空完成（或确认剪贴板已不属于本应用）；false = 剪贴板被
+///   占用/内容变化，本次未完成 —— 调用方据此保留重试任务；
+/// - 归属判断（OpenClipboard 之前）与真正清空之间存在窗口，期间其他应用
+///   可能放入新内容 —— 成功获取剪贴板访问权**之后**二次核对归属再清空，
+///   绝不误清他人内容（对齐「其他软件内容完全不碰」的承诺）。
 #[cfg(windows)]
-fn wipe_if_vault_clipboard() {
+fn wipe_if_vault_clipboard() -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
     };
 
     if !is_vault_clipboard() {
-        return;
+        return true; // 已不属于本应用：任务完成（不误清他人内容）
     }
-    let seq_before = unsafe { GetClipboardSequenceNumber() };
     unsafe {
-        if OpenClipboard(HWND::default()).is_err() {
-            return; // 被其他程序短暂占用：放弃本次（下一次复制会重新武装）
+        // OpenClipboard 被其他程序短暂持有时最多重试 3 次（每次间隔 30ms）
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(HWND::default()).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
+        if !opened {
+            return false; // 被占用：保留任务重试（不再直接放弃）
+        }
+        // 打开后二次核对归属：内容已换成其他应用的新内容 → 不清空
+        if !is_vault_clipboard() {
+            let _ = CloseClipboard();
+            return true;
+        }
+        let seq_before = GetClipboardSequenceNumber();
         let emptied = EmptyClipboard();
         let _ = CloseClipboard();
         if emptied.is_ok() {
@@ -437,7 +498,9 @@ fn wipe_if_vault_clipboard() {
             if seq_after == seq_before.wrapping_add(1) {
                 LAST_CLEARED_SEQ.store(seq_after, Ordering::Relaxed);
             }
+            return true;
         }
+        false
     }
 }
 

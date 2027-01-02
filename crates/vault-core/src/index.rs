@@ -255,6 +255,30 @@ impl Index {
         files.keys().any(|k| more(k)) || folders.keys().any(|k| more(k))
     }
 
+    /// 3.3.3（H-02 修复）：返回 `vpath` 的祖先前缀中第一个**已是文件**的前缀。
+    ///
+    /// 「目标上级路径是文件」会让文件条目成为目录树不可达的孤儿（且开启
+    /// 源擦除时源文件已被销毁）—— 所有写入索引的路径（导入 / add_file /
+    /// add_folder）都必须先经过本检查。
+    pub(crate) fn first_file_ancestor(
+        files: &HashMap<String, FileMeta>,
+        vpath: &str,
+    ) -> Option<String> {
+        let segs: Vec<&str> = vpath.split('/').skip(1).filter(|s| !s.is_empty()).collect();
+        if segs.len() < 2 {
+            return None;
+        }
+        let mut acc = String::new();
+        for seg in &segs[..segs.len() - 1] {
+            acc.push('/');
+            acc.push_str(seg);
+            if files.contains_key(&acc) {
+                return Some(acc);
+            }
+        }
+        None
+    }
+
     /// 3.1.1（审计修复）：补齐目标路径的**完整祖先链** folders 条目。
     ///
     /// 旧实现（`add_file` / `import_file_into_index`）只登记**直接父目录**：
@@ -264,26 +288,31 @@ impl Index {
     /// 只能靠搜索命中。`rewrite_folder_keys` 的跨命名空间注释已把这种「遗留
     /// 形态」当作必须防御的现实条件，此处从写入侧直接消除它。
     ///
-    /// 与既有**文件**同名的前缀不登记（保持 file/folder 命名空间不碰撞；
-    /// 这种形态属已损坏索引，由调用方的前置检查处理）。
+    /// 3.3.3（H-02 修复）：遇**文件前缀不再静默 break**，改为返回明确错误 ——
+    /// 静默 break 会留下目录树不可达的孤儿条目。调用方应在写入密文**之前**
+    /// 用 `first_file_ancestor` 预检，本函数是最后的防线。
     pub(crate) fn ensure_parent_folders(
         files: &HashMap<String, FileMeta>,
         folders: &mut HashMap<String, bool>,
         vpath: &str,
-    ) {
+    ) -> Result<(), VaultError> {
         let segs: Vec<&str> = vpath.split('/').skip(1).filter(|s| !s.is_empty()).collect();
         if segs.len() < 2 {
-            return; // 根下的直接子项：没有祖先需要登记
+            return Ok(()); // 根下的直接子项：没有祖先需要登记
         }
         let mut acc = String::new();
         for seg in &segs[..segs.len() - 1] {
             acc.push('/');
             acc.push_str(seg);
             if files.contains_key(&acc) {
-                break; // 前缀已是文件：不再继续制造同键
+                return Err(VaultError::Other(format!(
+                    "目标上级路径是文件，无法作为目录: {}",
+                    acc
+                )));
             }
             folders.entry(acc.clone()).or_insert(true);
         }
+        Ok(())
     }
 
     /// 归一化虚拟路径：去掉多余的 '/'、结尾 '/'、'.' 段。
@@ -402,7 +431,8 @@ impl<'a> IndexManager<'a> {
             }
         }
         // 3.1.1：补齐完整祖先链（旧实现只登记直接父目录 → 深层路径在 UI 中不可达）
-        Index::ensure_parent_folders(&index.files, &mut index.folders, &vpath);
+        // 3.3.3（H-02 修复）：祖先链穿越文件时明确报错（不再静默 break）
+        Index::ensure_parent_folders(&index.files, &mut index.folders, &vpath)?;
         self.vault.log_event(&format!("添加文件 '{}'", vpath));
         self.vault.save_index(index)?;
         Ok(())
@@ -453,6 +483,10 @@ impl<'a> IndexManager<'a> {
                 vpath
             )));
         }
+        // 3.3.3（M-09 修复）：多级路径（如 "a/b" 经 normalize_vpath 合法化）自动
+        // 补齐全部缺失父目录（`/nf/a/b` 不再产生无父目录 `/nf/a` 的孤儿条目）；
+        // 祖先链穿越已有文件时明确拒绝（与 ensure_parent_folders 的 H-02 防线一致）
+        Index::ensure_parent_folders(&index.files, &mut index.folders, &vpath)?;
         index.folders.insert(vpath.clone(), true);
         self.vault.log_event(&format!("创建文件夹 '{}'", vpath));
         self.vault.save_index(index)?;
@@ -666,34 +700,50 @@ impl<'a> IndexManager<'a> {
         let mut ok = 0usize;
         let mut fail = 0usize;
         let mut errors: Vec<String> = Vec::new();
+        // 3.3.3（L-12 修复）：先归一化并按深度排序，去除嵌套选中项 —— 祖先
+        // 目录也在本次移动集合中时，子路径随父目录整体移动；旧实现逐项移动
+        // 会让子项在父项移动后报「不存在」计入失败（虚假失败）。嵌套子项
+        // 直接忽略，不计成功也不计失败。
+        let mut normed: Vec<(usize, String)> = Vec::new();
         for vp in vpaths {
             // 3.0.1（#27 修复）：入口统一归一化（旧实现只去尾斜杠，"/a//b" 之类
             // 输入静默失配 —— 与删除/提取路径的归一化纪律一致）
-            let vp_norm = match Index::clean_vpath(vp) {
-                Some(p) if p != "/" => p,
+            match Index::clean_vpath(vp) {
+                Some(p) if p != "/" => normed.push((p.matches('/').count(), p)),
                 _ => {
                     fail += 1;
                     errors.push(format!("{}: 非法路径", vp));
-                    continue;
                 }
-            };
-            let is_dir = index.folders.contains_key(vp_norm.as_str());
-            let is_file = index.files.contains_key(vp_norm.as_str());
+            }
+        }
+        normed.sort();
+        let mut accepted: Vec<String> = Vec::new();
+        for (_, p) in normed {
+            let nested = accepted
+                .iter()
+                .any(|a| p == *a || p.starts_with(&format!("{}/", a)));
+            if !nested {
+                accepted.push(p);
+            }
+        }
+        for vp in &accepted {
+            let is_dir = index.folders.contains_key(vp.as_str());
+            let is_file = index.files.contains_key(vp.as_str());
             if !is_dir && !is_file {
                 fail += 1;
                 errors.push(format!("{}: 不存在", vp));
                 continue;
             }
             let r = if is_dir {
-                move_folder_in_index(&mut index, &vp_norm, dest_dir)
+                move_folder_in_index(&mut index, vp, dest_dir)
             } else {
-                move_file_in_index(&mut index, &vp_norm, dest_dir)
+                move_file_in_index(&mut index, vp, dest_dir)
             };
             match r {
                 Ok(()) => ok += 1,
                 Err(e) => {
                     fail += 1;
-                    errors.push(format!("{}: {}", vp_norm, e));
+                    errors.push(format!("{}: {}", vp, e));
                 }
             }
         }
@@ -1079,7 +1129,7 @@ mod tests {
     #[test]
     fn ensure_parent_folders_registers_full_chain() {
         let mut idx = Index::new();
-        Index::ensure_parent_folders(&idx.files, &mut idx.folders, "/a/b/c/d.txt");
+        Index::ensure_parent_folders(&idx.files, &mut idx.folders, "/a/b/c/d.txt").unwrap();
         assert!(idx.folders.contains_key("/a"));
         assert!(idx.folders.contains_key("/a/b"));
         assert!(idx.folders.contains_key("/a/b/c"));
@@ -1087,13 +1137,13 @@ mod tests {
         assert!(!idx.folders.contains_key("/a/b/c/d.txt"));
         // 根下直接子项不需要任何祖先
         let mut flat = Index::new();
-        Index::ensure_parent_folders(&flat.files, &mut flat.folders, "/x.txt");
+        Index::ensure_parent_folders(&flat.files, &mut flat.folders, "/x.txt").unwrap();
         assert!(flat.folders.is_empty());
     }
 
-    // 3.1.1：祖先前缀已是文件时停止登记（不得制造 file/folder 同键）
+    // 3.3.3（H-02 修复）：祖先前缀已是文件时明确报错（不再静默 break 留孤儿）
     #[test]
-    fn ensure_parent_folders_stops_at_file_prefix() {
+    fn ensure_parent_folders_errors_at_file_prefix() {
         let mut idx = Index::new();
         idx.files.insert(
             "/a".into(),
@@ -1106,9 +1156,33 @@ mod tests {
                 layout: ChunkLayout::Legacy,
             },
         );
-        Index::ensure_parent_folders(&idx.files, &mut idx.folders, "/a/b/c.txt");
+        let r = Index::ensure_parent_folders(&idx.files, &mut idx.folders, "/a/b/c.txt");
+        assert!(r.is_err(), "祖先链穿越文件必须报错，不得静默 break");
         assert!(!idx.folders.contains_key("/a"), "与文件同名的前缀不得登记");
         assert!(!idx.folders.contains_key("/a/b"));
+    }
+
+    // 3.3.3（H-02 修复）：first_file_ancestor 精确定位第一个文件祖先
+    #[test]
+    fn first_file_ancestor_finds_file_prefix() {
+        let mut idx = Index::new();
+        idx.files.insert(
+            "/a/b".into(),
+            FileMeta {
+                name: "b".into(),
+                size: 1,
+                offset: 0,
+                length: 29,
+                aad_tag: None,
+                layout: ChunkLayout::Legacy,
+            },
+        );
+        assert_eq!(
+            Index::first_file_ancestor(&idx.files, "/a/b/c.txt").as_deref(),
+            Some("/a/b")
+        );
+        assert_eq!(Index::first_file_ancestor(&idx.files, "/a/b"), None);
+        assert_eq!(Index::first_file_ancestor(&idx.files, "/x/y/z"), None);
     }
 
     // 3.1.1：validate 与读取侧共用 resolve_chunk_plan —— 合法布局必须通过，

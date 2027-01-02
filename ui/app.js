@@ -1,4 +1,4 @@
-// LynVault 3.3.2 主界面脚本（wry + tao 自封壳 + IPC 白名单桥接）
+// LynVault 3.3.3 主界面脚本（wry + tao 自封壳 + IPC 白名单桥接）
 // 通过 tauri-shim.js 提供的 __TAURI__ 兼容子集调用后端命令
 let invoke, tauriOpen, tauriSave;
 
@@ -372,7 +372,15 @@ function showDialog(title, bodyHtml, buttons, wide, cls) {
             if (b.action) {
                 // N3 修复：如果 action 返回 false 或 Promise<false>，则不关闭对话框
                 // 用于密码错误后保留密码框让用户重试
-                const ret = b.action();
+                // 3.3.3（L-19）：同步回调抛错不再向上传播到 DOM 事件层（未捕获
+                // 异常）—— 记录并按「保留对话框」处理，让用户可重试或取消
+                let ret;
+                try {
+                    ret = b.action();
+                } catch (e) {
+                    console.error('[LynVault] dialog action error:', e);
+                    return;
+                }
                 if (ret && typeof ret.then === 'function') {
                     // 异步执行期间禁用本对话框按钮
                     ownButtons.forEach(x => x.disabled = true);
@@ -696,11 +704,28 @@ function _uiBody(msg, icon) {
     return '<p style="white-space:pre-wrap;margin:0 0 8px"><b style="font-size:15px">' + icon + '</b>' + safe + '</p>';
 }
 
+// 3.3.3（L-19）：快照对话框输入框的**实时值**与挂起的取消回调 —— innerHTML
+// 只序列化 value 初始属性，用户已输入的内容在 uiAsk/uiMessage 叠加后恢复
+// 即丢失；_activeCancelHandler 不保存则恢复后的输入框按 Esc 取消时外层
+// Promise 悬挂。
+function _snapshotDialogInputs() {
+    return [...$('dialog-body').querySelectorAll('input, select, textarea')].map(el => el.value);
+}
+
+function _restoreDialogInputs(values) {
+    const els = [...$('dialog-body').querySelectorAll('input, select, textarea')];
+    els.forEach((el, i) => {
+        if (i < values.length && el.value !== values[i]) el.value = values[i];
+    });
+}
+
 function uiAsk(msg, opts = {}) {
     return new Promise(resolve => {
         const prev = {
             title: $('dialog-title').textContent,
             body: $('dialog-body').innerHTML,
+            inputValues: _snapshotDialogInputs(),
+            cancelHandler: _activeCancelHandler,
             visible: !$('dialog').classList.contains('hidden'),
             buttons: [...$('dialog-buttons').querySelectorAll('button')].map(b => ({
                 text: b.textContent, cls: b.className, onclick: b.onclick, disabled: b.disabled,
@@ -716,6 +741,8 @@ function uiAsk(msg, opts = {}) {
                 [...$('dialog-buttons').querySelectorAll('button')].forEach((b, i) => {
                     if (prev.buttons[i]) b.disabled = prev.buttons[i].disabled;
                 });
+                _restoreDialogInputs(prev.inputValues);
+                _activeCancelHandler = prev.cancelHandler;
             } else {
                 hideDialog();
             }
@@ -734,6 +761,8 @@ function uiMessage(msg, opts = {}) {
         const prev = {
             title: $('dialog-title').textContent,
             body: $('dialog-body').innerHTML,
+            inputValues: _snapshotDialogInputs(),
+            cancelHandler: _activeCancelHandler,
             visible: !$('dialog').classList.contains('hidden'),
             buttons: [...$('dialog-buttons').querySelectorAll('button')].map(b => ({
                 text: b.textContent, cls: b.className, onclick: b.onclick, disabled: b.disabled,
@@ -749,6 +778,8 @@ function uiMessage(msg, opts = {}) {
                 [...$('dialog-buttons').querySelectorAll('button')].forEach((b, i) => {
                     if (prev.buttons[i]) b.disabled = prev.buttons[i].disabled;
                 });
+                _restoreDialogInputs(prev.inputValues);
+                _activeCancelHandler = prev.cancelHandler;
             } else {
                 hideDialog();
             }
@@ -874,6 +905,7 @@ function buildFileRow(f) {
     const isFolder = f.type === 'folder';
     const div = document.createElement('div');
     div.className = 'file-item';
+    div.draggable = false;
     div.dataset.vpath = f.vpath;
     div.dataset.type = f.type;
     div.dataset.name = f.name;
@@ -937,6 +969,78 @@ function bindListDelegation() {
         }
         showItemMenu(e.clientX, e.clientY, { vpath: el.dataset.vpath, type: el.dataset.type, name: el.dataset.name }, state.selectedItems.length);
     });
+}
+
+// 3.3.3：从列表直接拖拽文件 / 文件夹到系统（Windows 原生 OLE CF_HDROP）。
+// HTML5 DataTransfer 无法向 Explorer 提供真实文件路径，因此拖动超过阈值后
+// 调用后端 start_extract_drag：后端提取到临时目录并接管原生拖放循环。
+function startExtractDrag(vpaths) {
+    setStatus('正在准备拖出...');
+    // 3.3.3（H-04 修复）：拖出前先经**原生**确认框授权并取得绑定本次拖出
+    // 范围的短时令牌（begin_drag_export）—— 旧实现把「WebView 发来一组
+    // vpaths」等同于「用户正在亲手拖拽」，脚本注入即可静默把保险柜明文
+    // 解密落盘。会话内确认过一次后后端不再重复弹窗。
+    return invoke('begin_drag_export', { vpaths })
+        .then(token => {
+            if (!token) throw new Error('拖出未获授权');
+            return invoke('start_extract_drag', { vpaths, token });
+        })
+        .then(raw => {
+        const res = data_of(raw);
+        if (res && res.status === 'dropped') {
+            setStatus(`已拖出 ${res.ok} 个文件（临时明文将自动擦除）`);
+            if (res.fail > 0 && res.errors && res.errors.length) {
+                showInlineListError(`拖出时有 ${res.fail} 个文件失败：`, res.errors);
+            }
+        } else {
+            setStatus('已取消拖出');
+        }
+    }).catch(e => {
+        setStatus('拖出失败');
+        showError(String(e));
+    });
+}
+
+function bindDragOut() {
+    if (!IS_WINDOWS) return; // 非 Windows 平台请走「提取」按钮
+    const list = $('file-list');
+    let candidate = null;
+    let active = false;
+    let suppressClick = false;
+
+    // 禁止 WebView2 启动 HTML5 文本/图标拖动，避免与原生拖出抢手势
+    list.addEventListener('dragstart', e => e.preventDefault());
+
+    // 吞掉拖出结束后的合成 click（OLE 拖放期间不保证产生 mouseup/click）
+    list.addEventListener('click', (e) => {
+        if (!suppressClick) return;
+        suppressClick = false;
+        e.stopPropagation();
+        e.preventDefault();
+    }, true);
+
+    list.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || !state.vaultOpen || active) return;
+        const el = e.target.closest('.file-item');
+        if (!el) return;
+        const vpaths = el.classList.contains('selected') && state.selectedItems.length
+            ? state.selectedItems.map(i => i.vpath)
+            : [el.dataset.vpath];
+        candidate = { x: e.clientX, y: e.clientY, vpaths };
+    });
+
+    document.addEventListener('mousemove', (e) => {
+        if (!candidate || active) return;
+        if (Math.abs(e.clientX - candidate.x) < 8 && Math.abs(e.clientY - candidate.y) < 8) return;
+        const vpaths = candidate.vpaths;
+        candidate = null;
+        active = true;
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 300);
+        startExtractDrag(vpaths).then(() => { active = false; }, () => { active = false; });
+    });
+
+    document.addEventListener('mouseup', () => { candidate = null; });
 }
 
 function selectItem(el, e) {
@@ -1182,6 +1286,13 @@ async function importFiles() {
     // 2.8.2（H2）：文件选择改由后端对话框完成，凭一次性令牌调用导入命令
     const pick = await invoke('dialog_pick_files').catch(e => { showError(String(e)); return null; });
     if (!pick || !pick.token || !pick.paths.length) return;
+    const decision = await askImportConflictResolution({
+        paths: pick.paths,
+        destBase: state.currentFolder,
+        mode: 'files',
+        token: pick.token,
+    });
+    if (!decision) return;
     setBusy(true);
     setStatus(`正在导入 ${pick.paths.length} 个文件...`);
     try {
@@ -1190,11 +1301,13 @@ async function importFiles() {
             token: pick.token,
             srcPaths: pick.paths,
             destBase: state.currentFolder,
+            conflictAction: decision.action,
+            overwriteToken: decision.overwriteToken || null,
         }));
         await listFolder(state.currentFolder);
         setStatus((res.fail > 0
             ? `导入完成: 成功 ${res.ok} 个，失败 ${res.fail} 个`
-            : `导入完成: ${res.ok} 个文件`) + wipeSummarySuffix(res));
+            : `导入完成: ${res.ok} 个文件`) + conflictSkipSuffix(res) + wipeSummarySuffix(res));
         if (res.fail > 0 && res.errors && res.errors.length) {
             showInlineListError(`以下 ${res.fail} 个文件导入失败：`, res.errors);
         }
@@ -1221,6 +1334,65 @@ function showWipeWarnings(res) {
     }
 }
 
+// 3.3.3：导入前重复文件检测与覆盖确认弹窗。
+// 返回 { action: 'overwrite'|'skip'|'reject', overwriteToken? }；用户取消返回 null。
+// 预检失败时退回后端默认 Reject 策略（冲突项报错，不静默覆盖）。
+function askImportConflictResolution(opts) {
+    return new Promise(resolve => {
+        (async () => {
+            let check;
+            try {
+                check = data_of(await invoke('check_import_conflicts', opts));
+            } catch (e) {
+                resolve({ action: 'reject' });
+                return;
+            }
+            const conflicts = (check && check.conflicts) || [];
+            if (!conflicts.length) {
+                resolve({ action: 'reject' });
+                return;
+            }
+            const limit = 15;
+            const list = conflicts.slice(0, limit).map(c => escapeHtml(c)).join('<br>');
+            const more = conflicts.length > limit
+                ? `<br>…… 另有 ${conflicts.length - limit} 项` : '';
+            const body =
+                `<p>发现 ${conflicts.length} 个重复目标（保险柜中已存在同名项目）：</p>` +
+                `<div style="max-height:34vh;overflow:auto;font-size:12px;line-height:1.7;padding:6px 8px;background:rgba(0,0,0,.04);border-radius:6px">${list}${more}</div>` +
+                `<p style="margin-top:10px;font-size:12px;color:var(--muted)">` +
+                `「覆盖」替换同名文件内容；「跳过重复项」仅导入不冲突的项目；「取消」放弃本次导入。</p>`;
+            // 3.3.3（M-16 修复）：注册取消回调 —— 旧实现 Promise 只由三个按钮
+            // resolve，用户按 Esc / 点遮罩 / 锁屏触发 hideDialog() 时 resolve
+            // 永不调用：importFiles()/importFolder()/拖放 handler 永久停在
+            // await，闭包里的对话框令牌与源路径数组泄漏。取消语义与 showInput
+            // 一致（resolve(null) → 调用方安全中止导入），按钮 resolve 后清除。
+            const done = (val) => {
+                _activeCancelHandler = null;
+                resolve(val);
+            };
+            _activeCancelHandler = () => done(null);
+            showDialog('重复文件提示', body, [
+                {
+                    text: '覆盖', cls: 'btn-ok',
+                    action: () => done({ action: 'overwrite', overwriteToken: check.overwriteToken || null }),
+                },
+                {
+                    text: '跳过重复项',
+                    action: () => done({ action: 'skip' }),
+                },
+                {
+                    text: '取消', cls: 'btn-cancel',
+                    action: () => done(null),
+                },
+            ]);
+        })();
+    });
+}
+
+function conflictSkipSuffix(res) {
+    return res && res.skippedConflicts ? `，跳过重复 ${res.skippedConflicts} 个` : '';
+}
+
 // 2.8.2：批量操作失败明细的展示（转义后进对话框，不再只有干巴巴的计数）
 function showInlineListError(title, lines) {
     const safe = lines.slice(0, 20).map(l => '<li>' + escapeHtml(l) + '</li>').join('');
@@ -1234,6 +1406,13 @@ async function importFolder() {
     const pick = await invoke('dialog_pick_folder').catch(e => { showError(String(e)); return null; });
     if (!pick || !pick.token || !pick.paths.length) return;
     const folder = pick.paths[0];
+    const decision = await askImportConflictResolution({
+        paths: [folder],
+        destBase: state.currentFolder,
+        mode: 'folder',
+        token: pick.token,
+    });
+    if (!decision) return;
     setBusy(true);
     setStatus('正在导入文件夹...');
     try {
@@ -1241,10 +1420,13 @@ async function importFolder() {
             token: pick.token,
             srcFolder: folder,
             destBase: state.currentFolder,
+            conflictAction: decision.action,
+            overwriteToken: decision.overwriteToken || null,
         }));
         await listFolder(state.currentFolder);
         setStatus(`文件夹导入完成（成功 ${res.ok}，失败 ${res.fail}` +
-            (res.skippedSymlinks ? `，跳过符号链接 ${res.skippedSymlinks}` : '') + '）' + wipeSummarySuffix(res));
+            (res.skippedSymlinks ? `，跳过符号链接 ${res.skippedSymlinks}` : '') +
+            (res.skippedConflicts ? `，跳过重复 ${res.skippedConflicts}` : '') + '）' + wipeSummarySuffix(res));
         showWipeWarnings(res);
     } catch (e) {
         showError(String(e));
@@ -1351,8 +1533,9 @@ async function deleteSelected() {
 async function newFolder() {
     showInput('新建文件夹', '文件夹名称：', '', async (name) => {
         if (!name) return;
-        // 2.8.2：客户端先过归一化（与 listFolder 一致），含 '/'、'..' 的输入
-        // 由后端兜底拒绝，客户端不再发送未归一化的裸拼接
+        // 2.8.2：客户端先过归一化（与 listFolder 一致）。3.3.3（M-09 修正）：
+        // 后端 add_folder 对多级路径（"a/b" 归一化为子路径）会**自动补齐缺失
+        // 父目录**并拒绝祖先穿越文件 —— 不再是旧注释声称的「兜底拒绝」。
         const norm = normalizeVPath(state.currentFolder);
         if (norm === null) { showError('当前目录路径无效'); return false; }
         try {
@@ -1872,6 +2055,8 @@ function bindEvents() {
     bindGlobalShortcuts();
     // 2.8.1：列表事件委托（配合 fragment 渲染）
     bindListDelegation();
+    // 3.3.3：拖拽提取到系统
+    bindDragOut();
     // 2.8.0：空闲自动锁定的活动监听（mousemove 高频，noteActivity 内部节流）
     ['pointerdown', 'keydown', 'wheel', 'mousemove', 'touchstart'].forEach(evt => {
         document.addEventListener(evt, noteActivity, { passive: true });
@@ -1998,16 +2183,25 @@ function bindEvents() {
                         return; // 保险柜未打开且拖入的不是保险柜文件：忽略
                     }
 
+                    const decision = await askImportConflictResolution({
+                        paths,
+                        destBase: state.currentFolder,
+                        mode: 'dropped',
+                    });
+                    if (!decision) return;
                     setStatus(`正在导入 ${paths.length} 个项目...`);
                     const raw = await invoke('import_dropped_paths', {
                         paths,
                         destBase: state.currentFolder,
+                        conflictAction: decision.action,
+                        overwriteToken: decision.overwriteToken || null,
                     });
                     const res = data_of(raw);
                     await listFolder(state.currentFolder);
 
                     // 2.4.1：后端会把误拖入的保险柜文件分流出来（不导入）
                     let summary = res.summary || '拖放导入完成';
+                    summary += conflictSkipSuffix(res);
                     summary += wipeSummarySuffix(res);
                     if (res.vault_files && res.vault_files.length > 0) {
                         summary += `\n已跳过 ${res.vault_files.length} 个保险柜文件（不能嵌套导入，请先关闭当前保险柜再打开它）`;
@@ -2878,16 +3072,21 @@ async function flowClearDuress(parts) {
 
 // 演练：选择分区 + 胁迫密码（副本上完整触发，原件零接触）
 async function flowRehearseDuress(parts) {
-    const options = parts.map(a => `<option value="${escapeAttr(a)}">${escapeHtml(a)}</option>`).join('');
+    // 3.3.3（M-11 修复）：演练副本开柜时按输入口令撞「任意带胁迫标记的
+    // 分区」—— 下拉框选择根本不参与执行（后端 duress_rehearsal 不接收
+    // target），列出全部分区是误导性控件。改为只列出**已带标记**的分区作
+    // 提示，并在文案中如实说明「输入任一带胁迫标记分区的密码」。
+    // 已带标记分区的清单由 get_duress_status 无法逐个判别（标记藏在各自
+    // 加密索引内）—— 因此直接删掉下拉框，只保留提示文案。
+    void parts;
     showDialog('胁迫演练（1/2）',
-        '<label>胁迫分区：</label>' +
-        `<select id="dlg-duress-target">${options}</select>` +
         '<p class="audit-note">演练对保险柜临时副本执行完整触发（真实开柜 + 真实覆写 + 重开验证），' +
-        '副本用后安全擦除，原件零接触。大保险柜耗时较长。</p>',
+        '副本用后安全擦除，原件零接触。大保险柜耗时较长。</p>' +
+        '<p class="audit-note">请输入任一<b>已带胁迫标记</b>分区的密码；副本上该分区将正常解锁并触发' +
+        '其他分区销毁。未带标记的密码会被明确拒绝。</p>',
         [
             { text: '下一步', cls: 'btn-ok', action: async () => {
-                const target = $('dlg-duress-target').value;
-                const pwd = await _inputPassword('胁迫演练（2/2）', `输入「${target}」分区的密码：`);
+                const pwd = await _inputPassword('胁迫演练（2/2）', '输入带胁迫标记分区的密码：');
                 if (!pwd) return false;
                 setStatus('演练进行中：创建临时副本并完整触发…');
                 try {
@@ -2919,6 +3118,17 @@ async function invokeOpenVault(filePath, pwd) {
     try {
         return await invoke('open_vault', { path: filePath, password: pwd, keyFilePath: null });
     } catch (e) {
+        const msg = String(e || '');
+        // 3.3.3（M-01 修复）：只在确认是「密码/密钥错误」或「二因子锁定」时
+        // 才引导文件密钥重试 —— 旧实现捕获**任何**错误（扩展名门 / 冷却中 /
+        // 文件不可用）都弹「是否选择文件密钥重试」，用户花几秒选密钥后第二
+        // 次 open_vault 仍在冷却窗口内被拒，正常流程必失败。
+        const isAuthError = msg.includes('密码或密钥文件不正确')
+            || msg.includes('保险柜已锁定');
+        if (msg.includes('请稍后再试')) {
+            throw new Error(msg + '（冷却中，请等待几秒后再试）');
+        }
+        if (!isAuthError) throw e;
         const useKey = await uiAsk(
             '解锁失败。\n\n是否选择文件密钥重试开柜？（启用文件密钥二因子的分区需要；须选择与启用时一致的文件）',
             { title: '文件密钥', type: 'info' }
@@ -3157,8 +3367,10 @@ window.addEventListener('DOMContentLoaded', async () => {
                 openVaultFromExternal(evt.payload);
             });
             // 2.8.0：系统锁屏 / 睡眠 / 注销 → 后端已关闭保险柜，前端回启动弹窗。
-            // 2.8.1：仅 vaultOpen 时处理 —— 后端已改为只在实际关闭了保险柜时发射；
-            // 未开柜时忽略，避免把正在输入的密码框 / 设置对话框无理由关掉
+            // 3.3.3（L-26 修正）：system_lock_vault 无条件发射本事件（当前靠
+            // 下方 vaultOpen 守卫兜底，注释按真实行为修正）
+            // 2.8.1：仅 vaultOpen 时处理 —— 未开柜时忽略，避免把正在输入的
+            // 密码框 / 设置对话框无理由关掉
             await window.__TAURI__.event.listen('vault-locked', () => {
                 if (!state.vaultOpen) return;
                 toggleUI(false);
@@ -3166,6 +3378,19 @@ window.addEventListener('DOMContentLoaded', async () => {
                 hideCtxMenu();
                 setStatus('系统已锁定 / 睡眠，保险柜已自动关闭');
                 detectAndShowStartup();
+            });
+            // 3.3.3（M-06 修复）：后端空闲看门狗 / 关窗流程先通知前端走
+            // 「保存脏编辑 → 成功再关柜」流程（旧实现直接关柜，未保存文本
+            // 被前端销毁）；前端 8 秒未响应时后端兜底强制关柜。
+            await window.__TAURI__.event.listen('auto-lock-requested', () => {
+                if (!state.vaultOpen) return;
+                autoLockVault();
+            });
+            await window.__TAURI__.event.listen('close-requested', () => {
+                // 标题栏 / Alt+F4 / 托盘关闭：先保存脏编辑再关柜（后端 3 秒兜底）
+                if (state.vaultOpen) {
+                    autoLockVault().catch(() => {});
+                }
             });
             // 2.8.0：完整性体检进度（verify-bar 元素存在时刷新）
             // 3.0.0（优化1）：导入 / 提取进度事件 → 状态栏

@@ -49,6 +49,14 @@ const MAX_ZIP_ENTRIES: usize = 10_000;
 /// 2.5.1 新增：工作表数量上限。恶意 xlsx 可声明海量（空）工作表，
 /// 每个表头行不计入文本总量上限，旧实现可被堆到千万级。
 const MAX_SHEETS: usize = 1_000;
+/// 3.3.3（M-18 修复）：xls 预扫描的工作表数量上限 —— calamine `Xls::new`
+/// 在打开阶段物化全部表，1000 张的合法上限对内存毫无约束力；真实工作簿
+/// 极少超过 200 张
+const MAX_XLS_SHEETS: usize = 200;
+/// 3.3.3（M-18 修复）：全工作簿包围盒累计面积预算 —— 单表 4M 上限对多表
+/// 攻击无约束力（33 × 3M = 99M 格 ≈ 3GB 内存）。64M 格累计预算可拦住该
+/// 攻击向量，同时覆盖任何真实工作簿（Excel 全表满配也远超物理内存）
+const MAX_XLS_TOTAL_BBOX_AREA: u64 = 64_000_000;
 
 /// 2.5.1 新增：单表行数处理上限，超出即拒绝预览（防恶意大表）。
 const MAX_ROWS_PER_SHEET: usize = 1_000_000;
@@ -430,17 +438,18 @@ fn decrypt_agile_package(info: &[u8], package: &[u8], password: &str) -> Result<
     let derive = |block_key: &[u8]| derive_key(&h, block_key, p.enc_hash, p.enc_key_bits);
     let ok = password_ok(&p, &derive);
     // 中间密钥（secretKey）也要从 h 派生 —— 必须在零化 h 之前完成
-    let mut key3 = derive(&BLK_KEY_KEY_VALUE);
+    // 3.3.3（L-03 修复）：key3 改用 Zeroizing 管理 —— 旧实现手工 zeroize，
+    // `aes_cbc_decrypt(...).ok_or("文档已损坏")?` 的早退路径（442 行）会跳过
+    // 清零，口令派生的中间密钥原样留在堆上
+    let key3 = zeroize::Zeroizing::new(derive(&BLK_KEY_KEY_VALUE));
     let mut h = h;
     h.zeroize();
     if !ok {
-        key3.zeroize();
-        return Err("密码错误或文档已损坏".into());
+        return Err("密码错误或文档已损坏".into()); // key3 由 Zeroizing 自动擦除
     }
 
     // 中间密钥（secretKey）：解密 encryptedKeyValue
     let mut secret = aes_cbc_decrypt(&key3, &p.enc_salt, &p.key_value).ok_or("文档已损坏")?;
-    key3.zeroize();
     if secret.len() != p.data_key_bits / 8 {
         secret.zeroize();
         return Err("文档加密参数异常".into());
@@ -471,7 +480,7 @@ fn decrypt_agile_package(info: &[u8], package: &[u8], password: &str) -> Result<
         let mut iv_input = p.data_salt.clone();
         iv_input.extend_from_slice(&(i as u32).to_le_bytes());
         let iv = hash_bytes(p.data_hash, &iv_input);
-        let dec = match aes_cbc_decrypt(&secret, &iv, chunk) {
+        let mut dec = match aes_cbc_decrypt(&secret, &iv, chunk) {
             Some(d) => d,
             None => {
                 secret.zeroize();
@@ -481,6 +490,9 @@ fn decrypt_agile_package(info: &[u8], package: &[u8], password: &str) -> Result<
         };
         let take = dec.len().min(remaining);
         plain.extend_from_slice(&dec[..take]);
+        // 3.3.3（L-03 修复）：每块明文拷入 plain 后立即擦除（旧实现直接 drop，
+        // 最多 ~16384 个 4 KiB 块的文档明文残留在堆中）
+        dec.zeroize();
         remaining -= take;
     }
     secret.zeroize();
@@ -609,11 +621,14 @@ fn derive_standard_key_from_password(password: &str, salt: &[u8], key_bits: usiz
     pwd16.zeroize();
     let mut h = hash_bytes(HashAlg::Sha1, &buf);
     buf.zeroize();
+    // 3.3.3（L-21）：迭代计数用栈上固定缓冲拼接（旧实现每次迭代
+    // `i.to_le_bytes().to_vec()` + extend 建新堆缓冲，5 万次无意义小额分配）
     for i in 0u32..50_000 {
-        let mut tmp = i.to_le_bytes().to_vec();
-        tmp.extend_from_slice(&h);
-        let next = hash_bytes(HashAlg::Sha1, &tmp);
-        tmp.zeroize();
+        let mut tmp = [0u8; 4 + 20];
+        tmp[..4].copy_from_slice(&i.to_le_bytes());
+        let hlen = h.len().min(20);
+        tmp[4..4 + hlen].copy_from_slice(&h[..hlen]);
+        let next = hash_bytes(HashAlg::Sha1, &tmp[..4 + hlen]);
         h.zeroize();
         h = next;
     }
@@ -631,27 +646,22 @@ fn decrypt_standard_package(
     password: &str,
 ) -> Result<Vec<u8>, String> {
     let p = parse_standard_encryption_info(info)?;
-    let key = derive_standard_key_from_password(password, &p.salt, p.key_bits);
+    // 3.3.3（L-03 修复）：派生密钥改用 Zeroizing 管理 —— 旧实现在**每一条**
+    // 错误路径手工 `let mut key = key; key.zeroize();`（共 8 处副本），任何
+    // 一处遗漏或未来新增分支漏写都会把派生密钥以明文归还堆分配器
+    let key = zeroize::Zeroizing::new(derive_standard_key_from_password(
+        password, &p.salt, p.key_bits,
+    ));
 
     // 口令校验（AES-ECB）。
     // 2.8.1：verifier 比对改为恒定时间（与 Agile 路径的 ct_eq 纪律一致）。
-    // 3.0.1（#22 修复）：错误路径改为 move + zeroize —— 旧实现注释声称补了
-    // 清零，实际清零的是 clone，原 key 两条早退路径以明文 drop。
     let mut verifier = match aes_ecb_decrypt(&key, &p.encrypted_verifier) {
         Some(v) => v,
-        None => {
-            let mut key = key;
-            key.zeroize();
-            return Err("文档已损坏".to_string());
-        }
+        None => return Err("文档已损坏".to_string()), // key 由 Zeroizing 自动擦除
     };
     let verifier_hash = match aes_ecb_decrypt(&key, &p.encrypted_verifier_hash) {
         Some(v) => v,
-        None => {
-            let mut key = key;
-            key.zeroize();
-            return Err("文档已损坏".to_string());
-        }
+        None => return Err("文档已损坏".to_string()),
     };
     let expected = hash_bytes(HashAlg::Sha1, &verifier);
     use subtle::ConstantTimeEq;
@@ -664,41 +674,28 @@ fn decrypt_standard_package(
     let mut verifier_hash = verifier_hash;
     verifier_hash.zeroize();
     if !ok {
-        let mut key = key;
-        key.zeroize();
         return Err("密码错误或文档已损坏".into());
     }
 
     // 载荷：首 4 字节 u32 明文总长，跳过 8 字节，AES-ECB 整体解密后截断
     if package.len() < 8 {
-        let mut key = key;
-        key.zeroize();
         return Err("文档已损坏".into());
     }
     let total_size = u32::from_le_bytes(package[..4].try_into().unwrap()) as usize;
     if total_size > MAX_OFFICE_TEXT {
-        let mut key = key;
-        key.zeroize();
         return Err(format!(
             "文档解密后超过预览上限（{} 字节）",
             MAX_OFFICE_TEXT
         ));
     }
     if package.len() - 8 == 0 || !(package.len() - 8).is_multiple_of(16) {
-        let mut key = key;
-        key.zeroize();
         return Err("文档已损坏".into());
     }
     let mut plain = match aes_ecb_decrypt(&key, &package[8..]) {
         Some(d) => d,
-        None => {
-            let mut key = key;
-            key.zeroize();
-            return Err("文档已损坏".into());
-        }
+        None => return Err("文档已损坏".into()),
     };
-    let mut key = key;
-    key.zeroize();
+    drop(key); // Zeroizing 自动擦除
     if plain.len() < total_size {
         plain.zeroize();
         return Err("文档已损坏".into());
@@ -1044,6 +1041,16 @@ impl BboxTracker {
         self.max_c = self.max_c.max(c);
     }
 
+    /// 包围盒面积（空表为 0）—— 3.3.3（M-18）：xls 跨表累计预算用
+    fn area(&self) -> u64 {
+        if self.cells == 0 && self.max_r == 0 {
+            return 0;
+        }
+        let rows = (self.max_r.saturating_sub(self.min_r) + 1) as u64;
+        let cols = (self.max_c.saturating_sub(self.min_c) + 1) as u64;
+        rows.saturating_mul(cols)
+    }
+
     /// 包围盒面积超限检查（空表直接通过）
     fn check_area(&self) -> Result<(), String> {
         if self.cells == 0 && self.max_r == 0 {
@@ -1063,7 +1070,9 @@ impl BboxTracker {
 }
 
 /// H4：sharedStrings 预扫描 —— uniqueCount 声明与实际 <si> 计数同限。
-/// calamine 对 uniqueCount 直接 reserve(n)，几 KB 文件即可要求 TB 级分配。
+/// 注（3.3.3 L-26 修正）：calamine 0.41 已把 uniqueCount 的 reserve 封顶为
+/// min(n, 8192)，本检查防的是 `<si>` 数据本体与字符串总量的膨胀（并非
+/// reserve 放大），与上游行为核对后如实修正注释。
 fn count_shared_strings(xml: &[u8]) -> Result<(), String> {
     let text =
         std::str::from_utf8(xml).map_err(|_| "sharedStrings.xml 不是有效 UTF-8".to_string())?;
@@ -1234,26 +1243,33 @@ fn prescan_xlsx(data: &[u8]) -> Result<(), String> {
     }
 
     // 第二遍：sharedStrings（H4）与各 worksheet（H3）
-    if names.iter().any(|n| n == "xl/sharedStrings.xml") {
-        let mut f = archive
-            .by_name("xl/sharedStrings.xml")
-            .map_err(|e| format!("读取 sharedStrings.xml 失败: {}", e))?;
-        let mut xml = Vec::with_capacity(f.size().min(MAX_XLSX_ENTRY_UNCOMPRESSED) as usize);
-        f.read_to_end(&mut xml)
-            .map_err(|e| format!("读取 sharedStrings.xml 失败: {}", e))?;
-        count_shared_strings(&xml)?;
-    }
-    for name in &names {
-        if !name.starts_with("xl/worksheets/") || !name.ends_with(".xml") {
-            continue;
+    // 3.3.3（H-05 修复）：按 OPC 包关系解析真实路径 —— 旧实现硬编码
+    // xl/sharedStrings.xml 与 xl/worksheets/ 前缀，非默认目录的工作表
+    // 100% 绕过预扫描（可直接写显式坐标撑爆包围盒）。解析失败时回退
+    // 约定路径（与 calamine 的行为一致）。
+    let (worksheet_paths, shared_strings_path) = resolve_opc_part_paths(&mut archive);
+    let shared_path = shared_strings_path.unwrap_or_else(|| "xl/sharedStrings.xml".to_string());
+    if names.contains(&shared_path) {
+        if let Some(xml) = read_zip_entry_string(&mut archive, &shared_path) {
+            count_shared_strings(xml.as_bytes())
+                .map_err(|e| format!("sharedStrings 预扫描失败: {}", e))?;
         }
-        let mut f = archive
-            .by_name(name)
-            .map_err(|e| format!("读取工作表（{}）失败: {}", name, e))?;
-        let mut xml = Vec::with_capacity(f.size().min(MAX_XLSX_ENTRY_UNCOMPRESSED) as usize);
-        f.read_to_end(&mut xml)
-            .map_err(|e| format!("读取工作表（{}）失败: {}", name, e))?;
-        prescan_worksheet_xml(&xml).map_err(|e| format!("工作表 {} 预扫描失败: {}", name, e))?;
+    }
+    // 兜底：关系解析不出的场景退回目录枚举（ xl/worksheets/ 前缀）
+    let mut targets: Vec<String> = worksheet_paths;
+    if targets.is_empty() {
+        targets = names
+            .iter()
+            .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
+            .cloned()
+            .collect();
+    }
+    for name in &targets {
+        let Some(xml) = read_zip_entry_string(&mut archive, name) else {
+            continue; // calamine 解析该路径时自然报错
+        };
+        prescan_worksheet_xml(xml.as_bytes())
+            .map_err(|e| format!("工作表 {} 预扫描失败: {}", name, e))?;
     }
     Ok(())
 }
@@ -1283,6 +1299,12 @@ fn prescan_biff_records(workbook: &[u8]) -> Result<(), String> {
     let mut saw_bof = false;
     let mut depth = 0usize;
     let mut in_worksheet = true;
+    // 3.3.3（M-18 修复）：跨工作表累计预算 —— 旧实现每表独立结算包围盒后
+    // 重置，33 张各 3M 格（单表 < 4M 上限）的表可让 calamine `Xls::new` 在
+    // 打开阶段物化 ~1 亿格稠密矩阵（数 GB 内存）。累计面积与表数量在这里
+    // 前置拒绝。
+    let mut total_area: u64 = 0;
+    let mut sheet_count = 0usize;
 
     let mut off = 0usize;
     while off + 4 <= workbook.len() {
@@ -1300,6 +1322,12 @@ fn prescan_biff_records(workbook: &[u8]) -> Result<(), String> {
                 saw_bof = true;
                 if depth == 0 {
                     in_worksheet = p.len() >= 4 && rd16(p, 2) == 0x0010;
+                    if in_worksheet {
+                        sheet_count += 1;
+                        if sheet_count > MAX_XLS_SHEETS {
+                            return Err(format!("工作表数量超过安全上限（{}）", MAX_XLS_SHEETS));
+                        }
+                    }
                     bbox = BboxTracker::new();
                 }
                 depth += 1;
@@ -1311,6 +1339,13 @@ fn prescan_biff_records(workbook: &[u8]) -> Result<(), String> {
                     if depth == 0 {
                         if in_worksheet {
                             bbox.check_area()?;
+                            total_area = total_area.saturating_add(bbox.area());
+                            if total_area > MAX_XLS_TOTAL_BBOX_AREA {
+                                return Err(format!(
+                                    "全工作簿包围盒累计面积超过安全上限（{} 格）",
+                                    MAX_XLS_TOTAL_BBOX_AREA
+                                ));
+                            }
                         }
                         bbox = BboxTracker::new();
                         in_worksheet = false;
@@ -1393,7 +1428,15 @@ fn prescan_biff_records(workbook: &[u8]) -> Result<(), String> {
         off = payload_start + len;
     }
 
-    bbox.check_area()
+    bbox.check_area()?;
+    total_area = total_area.saturating_add(bbox.area());
+    if total_area > MAX_XLS_TOTAL_BBOX_AREA {
+        return Err(format!(
+            "全工作簿包围盒累计面积超过安全上限（{} 格）",
+            MAX_XLS_TOTAL_BBOX_AREA
+        ));
+    }
+    Ok(())
 }
 
 /// xls 预扫描入口：OLE 打开 Workbook/Book 流 → BIFF 记录扫描 → 再交 calamine。
@@ -1430,6 +1473,258 @@ fn prescan_xls_ole(data: &[u8]) -> Result<(), String> {
 }
 
 // ───────────────── XLS / XLSX 通用提取 ─────────────────
+
+// ═══════════════ 3.3.3（H-05 修复）：OPC 包关系解析与 XLSX 流式提取 ═══════════════
+
+/// 解析 OPC 关系 XML（_rels/.rels 或部件 rels）中指定 Type 的 Target 列表。
+fn parse_opc_relationships(xml: &str, type_suffix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) => {
+                if e.name().as_ref() == b"Relationship" {
+                    let mut ty = None;
+                    let mut target = None;
+                    for attr in e.attributes().with_checks(false).flatten() {
+                        let decoded = String::from_utf8(attr.value.to_vec()).ok();
+                        match attr.key.as_ref() {
+                            b"Type" => ty = decoded,
+                            b"Target" => target = decoded,
+                            _ => {}
+                        }
+                    }
+                    if let (Some(t), Some(tg)) = (ty, target) {
+                        if t.ends_with(type_suffix) {
+                            out.push(tg);
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+/// OPC Target 归一化：剥前导 '/'，按段折叠 ".." / "."，返回相对包根的路径。
+fn normalize_opc_path(base_dir: &str, target: &str) -> String {
+    let t = target.trim_start_matches('/');
+    // 外部 Target（URL / verbatim 设备路径，TargetMode="External"）不在解析
+    // 范围（calamine 同样忽略内部部件之外的目标）
+    if t.contains("://") {
+        return String::new();
+    }
+    let joined = format!("{}{}", base_dir, t);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// 目录前缀（含尾斜杠；根为 ""）
+fn opc_dir_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(pos) => path[..=pos].to_string(),
+        None => String::new(),
+    }
+}
+
+/// 3.3.3（H-05 修复）：按 OPC 包关系解析出 calamine 实际会读取的路径 ——
+/// 工作簿路径来自 `_rels/.rels` 的 officeDocument Target（可能不在 `xl/`），
+/// 工作表与 sharedStrings 路径来自工作簿部件自己的 rels。旧实现硬编码
+/// `xl/worksheets/` 与 `xl/sharedStrings.xml` 前缀：非默认目录（如
+/// `custom/workbook.xml` + `custom/sheets/s1.xml`）的工作表 100% 绕过预扫描。
+/// 返回 (worksheet 路径列表, sharedStrings 路径)。
+fn resolve_opc_part_paths<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> (Vec<String>, Option<String>) {
+    // 1. 根 rels → officeDocument Target
+    let root_rels = read_zip_entry_string(archive, "_rels/.rels");
+    let mut workbook_path: Option<String> = None;
+    if let Some(xml) = root_rels {
+        if let Some(t) = parse_opc_relationships(&xml, "/officeDocument").first() {
+            let p = normalize_opc_path("", t);
+            if !p.is_empty() {
+                workbook_path = Some(p);
+            }
+        }
+    }
+    // 兼容回退：rels 缺失/损坏时退回约定路径（calamine 同样会失败，无害）
+    let workbook_path = workbook_path.unwrap_or_else(|| "xl/workbook.xml".to_string());
+    let wb_dir = opc_dir_of(&workbook_path);
+    let wb_rels_path = format!(
+        "{}_rels/{}.rels",
+        wb_dir,
+        workbook_path.rsplit('/').next().unwrap_or("workbook.xml")
+    );
+
+    // 2. 工作簿 rels → worksheet / sharedStrings Targets
+    let mut worksheets = Vec::new();
+    let mut shared_strings = None;
+    if let Some(xml) = read_zip_entry_string(archive, &wb_rels_path) {
+        for t in parse_opc_relationships(&xml, "/worksheet") {
+            let p = normalize_opc_path(&wb_dir, &t);
+            if !p.is_empty() {
+                worksheets.push(p);
+            }
+        }
+        if let Some(t) = parse_opc_relationships(&xml, "/sharedStrings").first() {
+            let p = normalize_opc_path(&wb_dir, t);
+            if !p.is_empty() {
+                shared_strings = Some(p);
+            }
+        }
+    }
+    (worksheets, shared_strings)
+}
+
+/// 按名读取 ZIP 条目为 String（失败返回 None；调用方回退约定路径）
+fn read_zip_entry_string<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<String> {
+    let f = archive.by_name(name).ok()?;
+    let cap = f.size().min(MAX_XLSX_ENTRY_UNCOMPRESSED) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    let mut limited = f.take(MAX_XLSX_ENTRY_UNCOMPRESSED + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+/// 3.3.3（H-05 修复）：XLSX 流式提取 —— 逐单元格读取，边读边检查坐标合法
+/// 性（行 < 上限、列 < 16384）、行数 / 文本总量预算。
+///
+/// 旧实现调用 `worksheet_range()` 让 calamine 物化**整个稠密 Range**（两个
+/// Vec：DataRef 与 Data，各 ~24-32 字节/格）之后才逐行检查上限 —— 预扫描的
+/// 坐标盲区（无 `r` 单元格 / 非 `xl/worksheets/` 路径）可让 98M 格稠密矩阵
+/// 分配 5GB+ 内存并直接 abort 进程（`catch_unwind` 拦不住分配器 abort）。
+/// 流式读取从根上消灭稠密分配：无论预扫描是否漏判，内存占用始终与真实
+/// 非空单元格数成正比。
+fn extract_xlsx_sheets_streaming<R: std::io::Read + std::io::Seek>(
+    workbook: &mut calamine::Xlsx<R>,
+) -> io::Result<String> {
+    const MAX_COLS_PER_ROW: usize = 16_384;
+    let mut output: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    let sheet_names = workbook.sheet_names().to_owned();
+    if sheet_names.len() > MAX_SHEETS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "工作表数量过多（{} 个，上限 {}），已拒绝预览",
+                sheet_names.len(),
+                MAX_SHEETS
+            ),
+        ));
+    }
+    for sheet_name in sheet_names {
+        let header = format!("── {} ──", sheet_name);
+        total += header.len() + 1;
+        if total > MAX_OFFICE_TEXT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "表格内容超过预览上限（64 MiB）",
+            ));
+        }
+        output.push(header);
+
+        let mut rows_seen = 0usize;
+        let mut cur_row: Option<u32> = None;
+        let mut line = String::new();
+        let mut line_budget = 0usize;
+        let flush_line =
+            |line: &mut String, output: &mut Vec<String>, total: &mut usize| -> io::Result<()> {
+                if !line.trim().is_empty() {
+                    *total += line.len() + 1;
+                    if *total > MAX_OFFICE_TEXT {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "表格内容超过预览上限（64 MiB）",
+                        ));
+                    }
+                    output.push(std::mem::take(line));
+                } else {
+                    line.clear();
+                }
+                Ok(())
+            };
+        let result = (|| -> io::Result<()> {
+            let mut cells = workbook
+                .worksheet_cells_reader(&sheet_name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            loop {
+                let cell = match cells.next_cell() {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // 单格解析失败：标注后继续（与旧行为的逐行容错同水位）
+                        let marker = format!("[单元格读取错误: {}]", e);
+                        total += marker.len() + 1;
+                        if total > MAX_OFFICE_TEXT {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "表格内容超过预览上限（64 MiB）",
+                            ));
+                        }
+                        output.push(marker);
+                        continue;
+                    }
+                };
+                let (r, c) = cell.get_position();
+                // 3.3.3（H-05）：坐标/行数预算前移到流式读取过程中 —— 超限
+                // 立即中止，不再依赖预扫描对 calamine 坐标状态机的完美模拟
+                if r as usize >= MAX_ROWS_PER_SHEET {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "工作表 '{}' 行数超过预览上限（{} 行）",
+                            sheet_name, MAX_ROWS_PER_SHEET
+                        ),
+                    ));
+                }
+                if c as usize >= MAX_COLS_PER_ROW {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("工作表 '{}' 列号超出 Excel 极限（16384）", sheet_name),
+                    ));
+                }
+                if cur_row != Some(r) {
+                    flush_line(&mut line, &mut output, &mut total)?;
+                    rows_seen += 1;
+                    cur_row = Some(r);
+                    line_budget = 0;
+                }
+                let val = calamine::Data::from(cell.get_value().clone());
+                let s = cell_to_string(&val);
+                line.push_str(&s);
+                line.push('\t');
+                line_budget += s.len() + 1;
+                if line_budget > 8 * 1024 * 1024 {
+                    // 单行超长防御（16384 列 × 长文本仍可能巨量）
+                    flush_line(&mut line, &mut output, &mut total)?;
+                    line_budget = 0;
+                }
+            }
+            flush_line(&mut line, &mut output, &mut total)?;
+            Ok(())
+        })();
+        result?;
+        output.push(String::new());
+    }
+    Ok(output.join("\n"))
+}
 
 /// 通用 calamine 工作表提取（消除 Xlsx 和 Xls 的重复逻辑）
 fn extract_calamine_sheets<R, RS>(workbook: &mut R) -> io::Result<String>
@@ -1524,8 +1819,17 @@ fn extract_xls_ole_text(data: &[u8]) -> io::Result<String> {
     use calamine::Xls;
     prescan_xls_ole(data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let cursor = Cursor::new(data);
-    let mut workbook: Xls<Cursor<&[u8]>> =
-        Xls::new(cursor).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // 3.3.3（M-18 修复）：calamine `Xls::new` 会在**打开阶段**物化全部工作表
+    // 的值/公式稠密矩阵（默认累计上限 100M 格 = 数 GB 内存），而 MAX_SHEETS
+    // 检查在其后才做 —— 33 张 3M 格的表即可瞬时分配 ~3GB。改用
+    // `new_with_options` 设定 8M 格全工作簿预算（远低于预扫描单表 4M×N 表
+    // 的合法上限，略高于预览文本预算），让 calamine 在每张表物化前按更低
+    // 预算拒绝；同时 LynVault 只取值不取公式（calamine 仍会物化公式矩阵，
+    // 属上游固定行为，预算已一并覆盖）。
+    let mut options = calamine::XlsOptions::default();
+    options.max_cells = 8_000_000;
+    let mut workbook: Xls<Cursor<&[u8]>> = Xls::new_with_options(cursor, options)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     extract_calamine_sheets(&mut workbook)
 }
 
@@ -1642,7 +1946,9 @@ fn extract_xlsx_text(data: &[u8]) -> io::Result<String> {
     let cursor = Cursor::new(data);
     let mut workbook: Xlsx<Cursor<&[u8]>> =
         Xlsx::new(cursor).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    extract_calamine_sheets(&mut workbook)
+    // 3.3.3（H-05 修复）：改用流式单元格读取 —— 不再让 calamine 物化稠密
+    // Range（预扫描的坐标/路径盲区曾可达 98M 格 ≈ 5GB+ 内存直接 abort）
+    extract_xlsx_sheets_streaming(&mut workbook)
 }
 
 fn cell_to_string(cell: &calamine::Data) -> String {
