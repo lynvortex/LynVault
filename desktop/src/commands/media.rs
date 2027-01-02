@@ -61,9 +61,12 @@ impl MediaSlot {
 
 impl Drop for MediaSlot {
     fn drop(&mut self) {
-        if let Ok(mut guard) = MEDIA_INFLIGHT.lock() {
-            *guard = guard.saturating_sub(1);
-        }
+        // 3.3.0（V-21）：与获取侧一致恢复中毒锁，避免 panic 后槽位永久泄漏
+        let mut guard = match MEDIA_INFLIGHT.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        *guard = guard.saturating_sub(1);
     }
 }
 /// 媒体扩展名 → MIME（白名单即映射表）
@@ -290,23 +293,23 @@ pub(crate) fn media_stream_for_vault(
 
     match vault.read_media_range(&vpath, start, end) {
         Ok(data) => {
-            let status = if request.headers().get("range").is_some() {
-                206
-            } else {
-                200
-            };
-            Ok(http::Response::builder()
-                .status(status)
+            // 3.3.0（V-20）：无 Range 但被 16 MiB 窗口截断时必须回 206 且带
+            // Content-Range；只有完整响应才回 200（且不带 Content-Range）。
+            let has_range = request.headers().get("range").is_some();
+            let partial = has_range || end < file_size;
+            let mut builder = http::Response::builder()
+                .status(if partial { 206 } else { 200 })
                 .header("Content-Type", mime)
                 .header("Accept-Ranges", "bytes")
                 .header("Cache-Control", "no-store")
-                .header(
+                .header("Content-Length", data.len().to_string());
+            if partial {
+                builder = builder.header(
                     "Content-Range",
                     format!("bytes {}-{}/{}", start, end - 1, file_size),
-                )
-                .header("Content-Length", data.len().to_string())
-                .body(data)
-                .unwrap())
+                );
+            }
+            Ok(builder.body(data).unwrap())
         }
         Err(e) => {
             log::warn!("媒体流式读取失败（区间已脱敏）: {}", e);

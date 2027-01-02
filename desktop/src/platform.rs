@@ -11,6 +11,20 @@ use std::path::PathBuf;
 #[cfg(windows)]
 static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// 3.3.0：托盘「退出」请求。备用 GUI（eframe）的 update 每帧轮询该标志，
+/// 先正常关柜再关闭窗口；WebView 主界面由 bridge::exit_app 直接投递退出事件。
+static EXIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 3.3.0：请求进程退出（托盘「退出」使用）
+pub fn request_exit() {
+    EXIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 3.3.0：消费退出请求（读到即清零）
+pub fn take_exit_request() -> bool {
+    EXIT_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// 主窗口创建成功后登记 HWND（防截屏 / 关闭等命令跨线程使用）
 #[cfg(windows)]
 pub fn set_main_hwnd(hwnd: windows::Win32::Foundation::HWND) {

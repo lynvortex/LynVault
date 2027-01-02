@@ -574,3 +574,73 @@ body.has-modal #status-bar { filter: grayscale(0.55) brightness(0.76); pointer-e
     box-shadow: none;
 }
 #dialog.settings-dialog .sg-persist-btn:hover { background: #f4f7fa; border-color: #9ab4cc; }
+
+
+/* ───────────────── 3.3.0：内容搜索 / 口令生成器 / 命中片段 ───────────────── */
+#btn-search-mode {
+    font-size: 12px;
+    padding: 4px 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(101, 117, 137, 0.28);
+    background: rgba(255, 255, 255, 0.72);
+    color: var(--muted);
+    cursor: pointer;
+    white-space: nowrap;
+}
+#btn-search-mode.active {
+    color: #fff;
+    background: linear-gradient(110deg, var(--accent-start), var(--accent-end));
+    border-color: transparent;
+}
+.file-item .fi-snippet {
+    color: var(--muted);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.file-item .fi-snippet mark {
+    background: rgba(255, 196, 0, 0.35);
+    color: inherit;
+    border-radius: 3px;
+    padding: 0 2px;
+}
+.pw-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0 2px;
+    flex-wrap: wrap;
+}
+.pw-tools .pw-gen {
+    font-size: 12px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(101, 117, 137, 0.28);
+    background: rgba(255, 255, 255, 0.82);
+    color: var(--ink);
+    cursor: pointer;
+    white-space: nowrap;
+}
+.pw-tools .pw-gen:hover {
+    border-color: var(--accent-start);
+    color: var(--accent-start);
+}
+.pw-tools .pw-strength-text {
+    font-size: 11px;
+    color: var(--muted);
+}
+.pw-tools .pw-strength-track {
+    flex: 1;
+    min-width: 90px;
+    height: 4px;
+    border-radius: 3px;
+    background: rgba(101, 117, 137, 0.18);
+    overflow: hidden;
+}
+.pw-tools .pw-strength-fill {
+    height: 100%;
+    width: 0;
+    background: #8a94a6;
+    transition: width 0.18s ease, background 0.18s ease;
+}

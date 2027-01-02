@@ -2468,3 +2468,140 @@ fn audit_array_deserialization_is_capped() {
     // 超过硬上限：拒绝
     assert!(serde_json::from_str::<Index>(&build(100_001)).is_err());
 }
+
+// ───────────────── 3.3.0：内容搜索 / 导入报告 ─────────────────
+
+#[test]
+fn content_search_finds_text_reports_line_and_skips_binary() {
+    let dir = tempdir("content-search");
+    let (mut v, _path) = new_vault(&dir);
+    let upload = dir.join("upload");
+    fs::create_dir_all(&upload).unwrap();
+    let txt = write_src(
+        &upload,
+        "notes.txt",
+        "first line\nSECRET plan Alpha line\nlast line Привет\n".as_bytes(),
+    );
+    let binary = write_src(&upload, "raw.txt", b"text\0binary");
+    let noext = write_src(&upload, "README", b"alpha no extension");
+    let srcs = vec![
+        txt.to_string_lossy().to_string(),
+        binary.to_string_lossy().to_string(),
+        noext.to_string_lossy().to_string(),
+    ];
+    let rep = v
+        .import_files_batch_report(&srcs, "/docs", None, None)
+        .expect("导入失败");
+    assert_eq!(rep.ok, 3, "报告应包含全部成功导入");
+    assert_eq!(rep.imported.len(), 3);
+
+    let hit = v
+        .search_file_content("/docs/notes.txt", "alpha")
+        .expect("搜索失败")
+        .expect("应命中（大小写不敏感）");
+    assert_eq!(hit.line, 2);
+    assert_eq!(hit.matched, "Alpha");
+    assert!(hit.prefix.contains("SECRET plan"));
+    assert!(hit.suffix.contains("line"));
+
+    // Unicode 大小写折叠
+    let uni = v
+        .search_file_content("/docs/notes.txt", "привет")
+        .expect("搜索失败")
+        .expect("Cyrillic 折叠应命中");
+    assert_eq!(uni.matched, "Привет");
+    assert_eq!(uni.line, 3);
+
+    // 含 NUL 的伪文本 / 无白名单扩展名 / 不存在的查询均应跳过
+    assert!(v
+        .search_file_content("/docs/raw.txt", "text")
+        .unwrap()
+        .is_none());
+    assert!(v
+        .search_file_content("/docs/README", "alpha")
+        .unwrap()
+        .is_none());
+    assert!(v
+        .search_file_content("/docs/notes.txt", "zzz")
+        .unwrap()
+        .is_none());
+
+    let all = v.search_contents("alpha", 10);
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].vpath, "/docs/notes.txt");
+}
+
+#[test]
+fn import_files_batch_report_only_lists_successful_sources() {
+    let dir = tempdir("import-report");
+    let (mut v, _path) = new_vault(&dir);
+    let good = write_src(&dir, "good.txt", b"ok");
+    let missing = dir.join("missing.txt");
+    let srcs = vec![
+        good.to_string_lossy().to_string(),
+        missing.to_string_lossy().to_string(),
+    ];
+    let rep = v
+        .import_files_batch_report(&srcs, "/", None, None)
+        .expect("批量导入不应整体失败");
+    assert_eq!((rep.ok, rep.fail), (1, 1));
+    assert_eq!(rep.imported, vec![good.to_string_lossy().to_string()]);
+    assert_eq!(rep.errors.len(), 1);
+}
+
+#[test]
+fn import_folder_report_lists_imported_source_files() {
+    let dir = tempdir("folder-report");
+    let (mut v, _path) = new_vault(&dir);
+    let root = dir.join("srcfolder");
+    let f1 = write_src(&root.join("sub"), "a.txt", b"aaa");
+    let f2 = write_src(&root, "b.txt", b"bbb");
+    let rep = v
+        .import_folder_report(&root, "/", None)
+        .expect("文件夹导入失败");
+    assert_eq!(rep.ok, 2);
+    assert_eq!(rep.fail, 0);
+    let imported: std::collections::HashSet<String> = rep.imported_files.into_iter().collect();
+    assert!(imported.contains(&f1.to_string_lossy().to_string()));
+    assert!(imported.contains(&f2.to_string_lossy().to_string()));
+}
+
+// ───────────────── 3.3.0 审查修复回归（V-14 / V-28）─────────────────
+
+#[test]
+fn folder_case_insensitive_collision_rejected() {
+    let dir = tempdir("folder-ci");
+    let (v0, path) = new_vault(&dir);
+    drop(v0);
+    let mut v = Vault::default();
+    v.open_and_authenticate(&path, PWD, None, None).unwrap();
+    {
+        let mut im = v.get_index_manager().unwrap();
+        im.add_folder("/Docs").unwrap();
+        // 大小写不同的同名文件夹必须被拒绝（V-14）
+        assert!(im.add_folder("/docs").is_err());
+        // 跨命名空间：同名文件也不得与已有文件夹仅大小写不同
+        let r = im.add_file("/DOCS", "DOCS", 0, 0, 0);
+        assert!(r.is_err(), "文件与文件夹大小写冲突应拒绝");
+        // 不同名不受影响
+        im.add_folder("/Other").unwrap();
+    }
+    // 改名到与既有文件夹仅大小写不同也必须拒绝
+    {
+        let mut im = v.get_index_manager().unwrap();
+        assert!(im.rename_folder("/Other", "docs").is_err());
+        // 仅大小写改名自身允许
+        im.rename_folder("/Docs", "DOCS").unwrap();
+    }
+}
+
+#[test]
+fn delete_nonexistent_folder_returns_error() {
+    let dir = tempdir("del-missing");
+    let (mut v, _path) = new_vault(&dir);
+    assert!(v.delete_folder("/no-such-folder").is_err());
+    {
+        let mut im = v.get_index_manager().unwrap();
+        assert!(im.remove_folder("/no-such-folder").is_err());
+    }
+}

@@ -47,6 +47,10 @@ pub const EDIT_MAX: usize = 4 * 1024 * 1024;
 /// 共享保险柜会话 —— 只被后台操作线程持有/修改
 pub type SharedVault = Arc<Mutex<Option<Vault>>>;
 
+/// 3.3.0（V-04）：GUI 内容搜索代次 —— 新搜索 / close / emergency_lock 递增；
+/// 搜索批间检查代次实现可取消，避免长扫描阻塞锁屏自动关柜。
+static GUI_SEARCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 // ───────────────── 数据类型 ─────────────────
 
 /// 文件列表条目（与主界面 ListItem 对齐）
@@ -56,6 +60,8 @@ pub struct Item {
     pub vpath: String,
     pub is_folder: bool,
     pub size: Option<u64>,
+    /// 3.3.0：内容搜索命中时的行号 + 片段（目录列表 / 文件名搜索为 None）
+    pub snippet: Option<String>,
 }
 
 /// 启动扫描命中（与主界面 scan_vault_files 对齐）
@@ -120,6 +126,8 @@ pub struct SettingsView {
     pub window_height: u32,
     pub enabled: bool,
     pub location: Option<String>,
+    /// 3.3.0：导入成功后 DoD 7-pass 擦除源文件（默认关闭）
+    pub wipe_source_after_import: bool,
 }
 
 /// 后台操作完成后的结构化载荷
@@ -127,6 +135,8 @@ pub enum OpPayload {
     Summary(String),
     Listing(Vec<Item>),
     Search(Vec<vault_core::SearchHit>),
+    /// 3.3.0：文本内容搜索结果
+    ContentSearch(Vec<vault_core::ContentSearchHit>),
     Preview(PreviewData),
     Partitions(Vec<PartitionRow>),
     Audit(Vec<AuditRow>),
@@ -176,6 +186,8 @@ pub enum OpKind {
     Close,
     List,
     Search,
+    /// 3.3.0：文本内容搜索
+    ContentSearch,
     Import,
     NewFolder,
     Rename,
@@ -383,11 +395,20 @@ pub fn op_open(
                 fk.as_deref(),
             ) {
                 Ok(idx) => {
-                    *shared.lock().unwrap_or_else(|p| p.into_inner()) = Some(vault);
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        // 3.3.0（V-27）：顶替会话前先安全关闭旧会话（审计落盘）
+                        if let Some(old) = guard.as_mut() {
+                            old.close();
+                        }
+                        *guard = Some(vault);
+                    }
                     match fk {
                         Some(resp) => crate::commands::set_session_file_key_response(resp),
                         None => crate::commands::clear_session_file_key_response(),
                     }
+                    media_proxy::stop();
+                    crate::commands::media::clear_media_tokens();
                     crate::clipboard_guard::start();
                     Ok(idx)
                 }
@@ -420,7 +441,17 @@ pub fn op_create(
             let mut vault = Vault::default();
             match vault.create(Path::new(&path), &password, key_data.as_deref()) {
                 Ok(()) => {
-                    *shared.lock().unwrap_or_else(|p| p.into_inner()) = Some(vault);
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        // 3.3.0（V-27）：替换旧会话前安全关闭（审计落盘 + 密钥清零）
+                        if let Some(old) = guard.as_mut() {
+                            old.close();
+                        }
+                        *guard = Some(vault);
+                    }
+                    crate::commands::clear_session_file_key_response();
+                    media_proxy::stop();
+                    crate::commands::media::clear_media_tokens();
                     crate::clipboard_guard::start();
                     Ok(())
                 }
@@ -436,6 +467,8 @@ pub fn op_create(
 /// 关闭保险柜（审计补落盘 + 密钥清零）
 pub fn op_close(shared: SharedVault) -> BusyOp {
     spawn_busy(OpKind::Close, "正在关闭保险柜", move |tx| {
+        // 3.3.0（V-04）：先取消进行中的内容搜索，再取会话锁
+        GUI_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         {
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(v) = guard.as_mut() {
@@ -478,6 +511,7 @@ pub fn op_list(shared: SharedVault, cwd: String) -> BusyOp {
                             vpath: vpath.clone(),
                             is_folder: true,
                             size: None,
+                            snippet: None,
                         });
                     }
                 }
@@ -491,6 +525,7 @@ pub fn op_list(shared: SharedVault, cwd: String) -> BusyOp {
                         vpath: vpath.clone(),
                         is_folder: false,
                         size: Some(meta.size),
+                        snippet: None,
                     });
                 }
             }
@@ -523,6 +558,77 @@ pub fn op_search(shared: SharedVault, query: String) -> BusyOp {
     })
 }
 
+/// 3.3.0：文本内容搜索（按需解密、不落盘）。批次取锁 + 代次取消：
+/// 每 8 个候选一批获取会话锁，批间检查 GUI_SEARCH_GEN —— 锁屏/睡眠触发的
+/// emergency_lock 与 close 会先递增代次，使长扫描尽快让出会话锁。
+pub fn op_search_content(shared: SharedVault, query: String) -> BusyOp {
+    spawn_busy(
+        OpKind::ContentSearch,
+        "正在搜索文件内容",
+        move |tx| {
+            let result = (|| -> Result<Vec<vault_core::ContentSearchHit>, String> {
+                let q = query.trim().to_string();
+                if q.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if q.chars().count() > 256 {
+                    return Err("搜索词过长（上限 256 字符）".into());
+                }
+                let my_gen = GUI_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                // 候选快照在短锁内完成
+                let candidates: Vec<String> = {
+                    let guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    let vault = guard.as_ref().ok_or("保险柜未打开")?;
+                    vault
+                        .content_search_candidates()
+                        .into_iter()
+                        .map(|(vp, _, _)| vp)
+                        .collect()
+                };
+                let limit = 200usize;
+                let mut scanned = 0usize;
+                let mut hits: Vec<vault_core::ContentSearchHit> = Vec::new();
+                for chunk in candidates.chunks(8) {
+                    if GUI_SEARCH_GEN.load(std::sync::atomic::Ordering::SeqCst) != my_gen {
+                        return Err("搜索已取消".into());
+                    }
+                    {
+                        let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                        let vault = match guard.as_mut() {
+                            Some(v) => v,
+                            None => return Err("保险柜未打开".into()),
+                        };
+                        for vp in chunk {
+                            if hits.len() >= limit {
+                                break;
+                            }
+                            scanned += 1;
+                            match vault.search_file_content(vp, &q) {
+                                Ok(Some(h)) => hits.push(h),
+                                Ok(None) => {}
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+                // 仅当仍为当前搜索时记录审计（只记扫描/命中数，不记查询词）
+                if GUI_SEARCH_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                    if let Ok(mut guard) = shared.lock() {
+                        if let Some(vault) = guard.as_mut() {
+                            vault.log_content_search(scanned, hits.len());
+                        }
+                    }
+                }
+                Ok(hits)
+            })();
+            let _ = tx.send(OpMsg::Finished(result.map(OpPayload::ContentSearch)));
+        },
+    )
+}
+
 /// 批量导入文件到当前目录
 pub fn op_import_files(shared: SharedVault, cwd: String, paths: Vec<String>) -> BusyOp {
     spawn_busy(OpKind::Import, "正在导入文件", move |tx| {
@@ -538,13 +644,34 @@ pub fn op_import_files(shared: SharedVault, cwd: String, paths: Vec<String>) -> 
             let chunk_cb = |done: u64, total: u64| {
                 let _ = tx.send(OpMsg::Bytes(done, total));
             };
-            let (ok, fail, errors) = vault
-                .import_files_batch(&paths, &base, Some(&file_cb), Some(&chunk_cb))
+            let report = vault
+                .import_files_batch_report(&paths, &base, Some(&file_cb), Some(&chunk_cb))
                 .map_err(|e| vault_err(&e))?;
-            let mut msg = format!("导入完成：成功 {} 个，失败 {} 个", ok, fail);
-            if !errors.is_empty() {
+            // 3.3.0：释放保险柜锁后再擦除源文件（默认关闭）
+            drop(guard);
+            let mut msg = format!("导入完成：成功 {} 个，失败 {} 个", report.ok, report.fail);
+            if crate::settings::load_effective().wipe_source_after_import
+                && !report.imported.is_empty()
+            {
+                let (wiped, dirs, warns) =
+                    crate::commands::wipe_after_import(&report.imported, &[]);
+                msg.push_str(&format!(
+                    "；已擦除源文件 {} 个{}",
+                    wiped,
+                    if dirs > 0 {
+                        format!("、移除空目录 {} 个", dirs)
+                    } else {
+                        String::new()
+                    }
+                ));
+                if !warns.is_empty() {
+                    msg.push_str("\n擦除告警：\n");
+                    msg.push_str(&warns.join("\n"));
+                }
+            }
+            if !report.errors.is_empty() {
                 msg.push_str("\n失败明细：\n");
-                msg.push_str(&errors.join("\n"));
+                msg.push_str(&report.errors.join("\n"));
             }
             Ok(msg)
         })();
@@ -564,13 +691,43 @@ pub fn op_import_folder(shared: SharedVault, cwd: String, src: String) -> BusyOp
             let file_cb = |done: usize, total: usize| {
                 let _ = tx.send(OpMsg::Progress(done, total));
             };
-            let (files, dirs, skipped) = vault
-                .import_folder(Path::new(&src), &base, Some(&file_cb))
+            let report = vault
+                .import_folder_report(Path::new(&src), &base, Some(&file_cb))
                 .map_err(|e| vault_err(&e))?;
-            Ok(format!(
-                "文件夹导入完成：{} 个文件，{} 个文件夹，跳过 {} 项",
-                files, dirs, skipped
-            ))
+            drop(guard);
+            // 3.3.0（V-25）：补充失败数与失败明细，避免部分失败被静默吞掉
+            let mut msg = format!(
+                "文件夹导入完成：成功 {} 个文件，失败 {} 个，跳过 {} 项",
+                report.ok, report.fail, report.skipped
+            );
+            // 3.3.0（V-26）：空文件夹也执行源空目录清理
+            if crate::settings::load_effective().wipe_source_after_import {
+                let roots = vec![src.clone()];
+                let (wiped, dirs, warns) =
+                    crate::commands::wipe_after_import(&report.imported_files, &roots);
+                msg.push_str(&format!(
+                    "；已擦除源文件 {} 个{}",
+                    wiped,
+                    if dirs > 0 {
+                        format!("、移除空目录 {} 个", dirs)
+                    } else {
+                        String::new()
+                    }
+                ));
+                if !warns.is_empty() {
+                    msg.push_str("\n擦除告警：\n");
+                    msg.push_str(&warns.join("\n"));
+                }
+            }
+            if !report.errors.is_empty() {
+                msg.push_str("\n失败明细：\n");
+                let shown = report.errors.len().min(50);
+                msg.push_str(&report.errors[..shown].join("\n"));
+                if report.errors.len() > shown {
+                    msg.push_str(&format!("\n…… 其余 {} 条省略", report.errors.len() - shown));
+                }
+            }
+            Ok(msg)
         })();
         let _ = tx.send(OpMsg::Finished(result.map(OpPayload::Summary)));
     })
@@ -771,13 +928,15 @@ pub fn op_preview(shared: SharedVault, vpath: String, office_password: Option<St
                 }
             } else {
                 // 其余一律按文本处理（与主界面一致的宽容语义）
-                let (content, editable, note) = match String::from_utf8(data.clone()) {
+                // 3.3.0（V-16）：不再 clone 整份明文；合法 UTF-8 时直接借用校验后
+                // to_owned，非法时 from_utf8_lossy，最后统一清零原始明文缓冲。
+                let (content, editable, note) = match std::str::from_utf8(&data) {
                     Ok(s) => {
                         let over = s.len() > EDIT_MAX;
                         let size_note = human_size(s.len() as u64);
                         if over {
                             (
-                                s,
+                                s.to_owned(),
                                 false,
                                 Some(format!(
                                     "文件超过编辑上限（4 MB），只读预览。当前 {}",
@@ -785,7 +944,7 @@ pub fn op_preview(shared: SharedVault, vpath: String, office_password: Option<St
                                 )),
                             )
                         } else {
-                            (s, true, None)
+                            (s.to_owned(), true, None)
                         }
                     }
                     Err(_) => (
@@ -816,14 +975,13 @@ pub fn op_save_text(shared: SharedVault, vpath: String, content: String) -> Busy
             if content.len() > EDIT_MAX {
                 return Err("内容过大：文本编辑上限 4 MB".into());
             }
-            let data = content.into_bytes();
+            // 3.3.0（V-15）：Zeroizing 持有 —— “保险柜未打开”等提前返回也清零
+            let data = zeroize::Zeroizing::new(content.into_bytes());
             let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
             let vault = guard.as_mut().ok_or("保险柜未打开")?;
-            let r = vault
+            vault
                 .update_file_content(&vpath, &data)
-                .map_err(|e| vault_err(&e));
-            vault_core::wipe::secure_wipe_vec(data);
-            r
+                .map_err(|e| vault_err(&e))
         })();
         let _ = tx.send(OpMsg::Finished(
             result.map(|_| OpPayload::Summary("已保存到保险柜".into())),
@@ -1195,6 +1353,7 @@ pub fn op_settings_load() -> BusyOp {
                     } else {
                         "固定安装（用户配置目录）".into()
                     }),
+                    wipe_source_after_import: s.wipe_source_after_import,
                 })
             }
             None => {
@@ -1206,6 +1365,7 @@ pub fn op_settings_load() -> BusyOp {
                     window_height: s.window_height.round() as u32,
                     enabled: false,
                     location: None,
+                    wipe_source_after_import: s.wipe_source_after_import,
                 })
             }
         };
@@ -1215,11 +1375,15 @@ pub fn op_settings_load() -> BusyOp {
 
 /// 保存设置。`enable_at` 非空表示同时启用持久化；为空时若未启用持久化则仅更新
 /// 进程内会话设置（本次运行有效，不写盘），与「保存设置」按钮语义一致。
+#[allow(clippy::too_many_arguments)]
 pub fn op_settings_save(
+    shared: SharedVault,
     autolock_minutes: u32,
     anti_screenshot: bool,
     window_width: u32,
     window_height: u32,
+    wipe_source_after_import: bool,
+    mut confirm_password: String,
     enable_at: Option<crate::settings::ConfigLocation>,
 ) -> BusyOp {
     spawn_busy(OpKind::SettingsSave, "正在保存设置", move |tx| {
@@ -1227,10 +1391,33 @@ pub fn op_settings_save(
             let mut s = crate::settings::load_active()
                 .map(|(_, s)| s)
                 .unwrap_or_default();
+            // 3.3.0（V-02）：保险柜打开期间降低安全等级（关防截屏 / 禁用自动锁）
+            // 必须验证当前分区口令 —— 与主界面 commands::save_settings 同一水位。
+            let current = crate::settings::load_effective();
+            let lowered = (current.anti_screenshot && !anti_screenshot)
+                || (current.autolock_minutes > 0 && autolock_minutes == 0);
+            if lowered {
+                let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(vault) = guard.as_mut() {
+                    if vault.is_open() {
+                        if confirm_password.is_empty() {
+                            return Err(
+                                "降低安全设置（关闭防截屏 / 禁用自动锁）需要输入当前分区密码确认"
+                                    .into(),
+                            );
+                        }
+                        let fk = session_file_key_response(vault)?;
+                        vault
+                            .verify_current_password(&confirm_password, None, fk.as_deref())
+                            .map_err(|_| "当前分区密码不正确，安全设置未更改".to_string())?;
+                    }
+                }
+            }
             s.autolock_minutes = autolock_minutes.min(240);
             s.anti_screenshot = anti_screenshot;
             s.window_width = window_width as f64;
             s.window_height = window_height as f64;
+            s.wipe_source_after_import = wipe_source_after_import;
             let s = s.sanitized();
             match enable_at {
                 Some(loc) => {
@@ -1258,6 +1445,7 @@ pub fn op_settings_save(
                         } else {
                             "固定安装（用户配置目录）".into()
                         }),
+                        wipe_source_after_import: saved.wipe_source_after_import,
                     }
                 }
                 None => SettingsView {
@@ -1267,10 +1455,12 @@ pub fn op_settings_save(
                     window_height: s.window_height.round() as u32,
                     enabled: false,
                     location: None,
+                    wipe_source_after_import: s.wipe_source_after_import,
                 },
             };
             Ok(view)
         })();
+        confirm_password.zeroize();
         let _ = tx.send(OpMsg::Finished(result.map(OpPayload::Settings)));
     })
 }
@@ -1701,6 +1891,8 @@ fn install_cjk_fonts(ctx: egui::Context) {
 /// 停止剪贴板保护、清理会话内文件密钥与媒体令牌、落盘审计并清零密钥，
 /// 再通知 UI 线程回到解锁页。可在任意后台线程调用，不阻塞渲染。
 pub fn emergency_lock(shared: &SharedVault, force_lock_tx: &Sender<()>) {
+    // 3.3.0（V-04）：先取消进行中的内容搜索，再取会话锁，避免锁屏关柜被长扫描阻塞
+    GUI_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     {
         let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(v) = guard.as_mut() {
@@ -1726,6 +1918,8 @@ fn install_platform_guards(shared: SharedVault, force_lock_tx: Sender<()>) {
             Arc::new(move || emergency_lock(&shared, &tx))
         };
         crate::system_events::spawn_with_lock(lock_cb);
+        // 3.3.0：托盘 + 全局热键（幂等；egui 下同样走 emergency_lock 回调）
+        crate::tray::spawn();
     }
     #[cfg(not(windows))]
     {

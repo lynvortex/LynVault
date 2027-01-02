@@ -108,6 +108,10 @@ impl Vault {
 
         // 1. 一次性加载索引，收集所有需要移除的条目
         let mut index = self.load_index()?;
+        // 3.3.0（V-28）：文件夹不存在时明确报错，不再空转 save_index 后返回成功
+        if !index.folders.contains_key(&vpath) {
+            return Err(VaultError::Other("文件夹不存在".into()));
+        }
 
         let files_to_wipe: Vec<(String, u64, u64)> = index
             .files

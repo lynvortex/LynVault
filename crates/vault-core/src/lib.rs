@@ -30,6 +30,7 @@ pub fn resolve_chunk_plan_for_fuzz(
 pub use error::VaultError;
 pub use index::{FileMeta, Index};
 pub use vault::{
-    is_vault_file, read_lock_info, read_vault_file_key_salt, read_vault_salt, IntegrityIssue,
-    LockInfo, PartitionInfo, SearchHit, Vault, VAULT_MAGIC,
+    is_vault_file, read_lock_info, read_vault_file_key_salt, read_vault_salt, ContentSearchHit,
+    ImportFilesReport, ImportFolderReport, IntegrityIssue, LockInfo, PartitionInfo, SearchHit,
+    Vault, CONTENT_SEARCH_MAX_FILE, VAULT_MAGIC,
 };

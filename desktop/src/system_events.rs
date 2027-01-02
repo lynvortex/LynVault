@@ -63,7 +63,28 @@ pub fn spawn_with_lock(lock: LockCallback) {
         .ok();
 }
 
-fn trigger_lock() {
+/// 3.3.0：同步执行锁柜回调（托盘「退出」在进程退出前必须等关柜真正完成
+/// —— 索引 / 审计落盘、剪贴板清空，再放行退出）。
+pub(crate) fn lock_now() {
+    let app = {
+        let guard = match APP.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    };
+    if let Some(lock) = app {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lock();
+        }));
+        if result.is_err() {
+            log::warn!("同步锁柜回调 panic（已捕获）");
+        }
+    }
+}
+
+/// 3.3.0：公开给托盘 / 全局热键复用（与锁屏 / 睡眠同一回调解密路径）
+pub(crate) fn trigger_lock() {
     use std::sync::atomic::Ordering;
     // 已有关闭流程在跑则合并（锁屏期间不会有新的解锁操作产生竞态）
     if LOCK_IN_FLIGHT

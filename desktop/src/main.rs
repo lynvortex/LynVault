@@ -16,12 +16,15 @@ mod gui;
 mod image_safety;
 // 3.2.0：平台能力薄层（防截屏 / MessageBox / ShellExecuteW / 已知目录）
 mod platform;
+mod secure_fs;
 mod settings;
 mod single_instance;
 // 3.2.0：可选文件密钥二因子 —— 由用户指定文件确定性派生 20 字节响应
 mod file_key;
 #[cfg(windows)]
 mod system_events;
+// 3.3.0：系统托盘与全局锁柜热键（Windows 实现；其它平台空实现）
+mod tray;
 
 use std::borrow::Cow;
 use std::fs::OpenOptions;
@@ -477,7 +480,13 @@ fn focus_main_window(window: &Window) {
 }
 
 /// 执行窗口动作；返回 true 表示应退出事件循环。
-fn handle_window_op(window: &Window, webview: &WebView, id: u64, op: bridge::WindowOp) -> bool {
+fn handle_window_op(
+    window: &Window,
+    webview: &WebView,
+    state: &Arc<commands::AppState>,
+    id: u64,
+    op: bridge::WindowOp,
+) -> bool {
     use bridge::WindowOp;
     match op {
         WindowOp::Minimize => {
@@ -497,6 +506,10 @@ fn handle_window_op(window: &Window, webview: &WebView, id: u64, op: bridge::Win
             let _ = webview.evaluate_script(
                 "window.__LYNV__ && window.__LYNV__.onCloseRequested && window.__LYNV__.onCloseRequested()",
             );
+            // 3.3.0（V-01）：退出前安全关柜（落盘索引/审计、清剪贴板；幂等）
+            if let Err(e) = commands::system_lock_vault(state) {
+                log::warn!("关闭窗口前安全关柜失败（仍将退出）: {}", e);
+            }
             return true;
         }
         WindowOp::Center => {
@@ -692,6 +705,8 @@ fn main() {
     #[cfg(windows)]
     {
         system_events::spawn(state.clone());
+        // 3.3.0：托盘 + 全局热键 Ctrl+Alt+L（主界面与备用界面共用）
+        tray::spawn();
         let watchdog_state = state.clone();
         std::thread::Builder::new()
             .name("idle-watchdog".into())
@@ -705,8 +720,6 @@ fn main() {
             .map_err(|e| log::warn!(".lyt 文件关联注册线程启动失败: {}", e))
             .ok();
     }
-    let _ = &state;
-
     // 事件循环：所有 UI / JS 交互都在此线程执行（WebView::evaluate_script
     // 由事件循环统一派发，工作线程只投递 UiEvent）
     event_loop.run(move |event, _event_loop_target, control_flow| {
@@ -716,6 +729,11 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // 3.3.0（V-01）：OS 关闭（Alt+F4 / 任务栏关闭）与按钮关闭同一收尾：
+                // 关柜落盘索引 / 审计并清空剪贴板，再退出事件循环
+                if let Err(e) = commands::system_lock_vault(&state) {
+                    log::warn!("系统关闭请求前安全关柜失败（仍将退出）: {}", e);
+                }
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(ui) => match ui {
@@ -726,12 +744,18 @@ fn main() {
                     let _ = webview.evaluate_script(&bridge::emit_script(&event, &payload));
                 }
                 bridge::UiEvent::Window { id, op } => {
-                    if handle_window_op(&window, &webview, id, op) {
+                    if handle_window_op(&window, &webview, &state, id, op) {
                         *control_flow = ControlFlow::Exit;
                     }
                 }
                 bridge::UiEvent::FocusWindow => focus_main_window(&window),
-                bridge::UiEvent::Exit => *control_flow = ControlFlow::Exit,
+                bridge::UiEvent::Exit => {
+                    // 3.3.0（V-01）：托盘退出 / 切 GUI 等退出事件同样先安全关柜（幂等）
+                    if let Err(e) = commands::system_lock_vault(&state) {
+                        log::warn!("退出事件前安全关柜失败（仍将退出）: {}", e);
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
             },
             _ => {}
         }

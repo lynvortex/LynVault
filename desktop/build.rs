@@ -134,7 +134,7 @@ BEGIN
       VALUE "FileDescription", "LynVault - anti-forensic encrypted vault"
       VALUE "FileVersion", "{v4}"
       VALUE "InternalName", "LynVault"
-      VALUE "LegalCopyright", "Copyright (C) LynVortex"
+      VALUE "LegalCopyright", "Copyright (C) 2026-2027 LynVortex"
       VALUE "OriginalFilename", "LynVault.exe"
       VALUE "ProductName", "LynVault"
       VALUE "ProductVersion", "{version}"

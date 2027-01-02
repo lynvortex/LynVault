@@ -30,7 +30,9 @@ mod session;
 pub use consts::VAULT_MAGIC;
 pub use fs_util::is_vault_file;
 pub use header::{read_lock_info, read_vault_file_key_salt, read_vault_salt, LockInfo};
-pub use maintenance::{IntegrityIssue, SearchHit};
+pub use maintenance::CONTENT_SEARCH_MAX_FILE;
+pub use maintenance::{ContentSearchHit, IntegrityIssue, SearchHit};
+pub use ops_import::{ImportFilesReport, ImportFolderReport};
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

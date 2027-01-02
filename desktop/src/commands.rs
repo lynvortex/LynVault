@@ -1,7 +1,5 @@
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vault_core::Vault;
@@ -360,12 +358,17 @@ pub async fn create_vault(
             // 分支核验，WebView 可在无原生确认的情况下于任意可写路径创建新文件
             //（新文件走 create_new 不会覆盖，但属于免确认的文件创建原语）。
             // 前端本就总是先经 dialog_pick_save 取令牌，对正常流程零影响。
-            let token = token
-                .as_deref()
-                .ok_or("缺少对话框令牌（请通过「新建保险柜」对话框选择位置）")?;
-            verify_dialog_paths(token, std::slice::from_ref(&path))?;
+            // 3.3.0（V-03）：密码长度与密钥文件加载先于令牌消费 —— 短密码/密钥
+            // 文件错误时前端保留密码框重试，不得把用户亲手选择的保存令牌烧掉
+            if password.chars().count() < 12 {
+                return Err("密码长度至少 12 位".into());
+            }
             let key_data = load_key_file(&key_file_path)?;
             let created: Result<(), String> = (|| {
+                let token = token
+                    .as_deref()
+                    .ok_or("缺少对话框令牌（请通过「新建保险柜」对话框选择位置）")?;
+                verify_dialog_paths(token, std::slice::from_ref(&path))?;
                 // 2.4.1（P2-20）：Vault::create 成功即进入已解锁会话
                 // （旧流程 create 后再 open_and_authenticate 要重复 8 次 Argon2id）
                 let mut vault = Vault::default();
@@ -514,6 +517,8 @@ pub async fn close_vault(state: Arc<AppState>) -> Result<(), String> {
         crate::clipboard_guard::stop();
         // 3.0.0（优化2）：媒体令牌作废
         clear_media_tokens();
+        // 3.3.0：取消进行中的内容搜索
+        CONTENT_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     })
     .await
@@ -597,6 +602,162 @@ pub async fn list_folder(state: Arc<AppState>, folder: String) -> Result<Vec<Lis
         Ok(items)
     })
     .await
+}
+
+// ───────────────── 3.3.0：随机密钥文件生成 ─────────────────
+
+/// 3.3.0：弹出原生「保存随机密钥文件」对话框，路径登记为一次性令牌。
+pub async fn dialog_pick_key_file_save() -> Result<serde_json::Value, String> {
+    catch("dialog_pick_key_file_save", || {
+        let picked = rfd::FileDialog::new()
+            .set_title("保存随机文件密钥（二次密钥）")
+            .add_filter("密钥文件", &["key"])
+            .set_file_name("lynvault-key.key")
+            .save_file();
+        match picked {
+            Some(p) => {
+                let s = p.to_string_lossy().into_owned();
+                let token = register_dialog_paths(vec![s.clone()])?;
+                Ok(serde_json::json!({ "token": token, "paths": [s] }))
+            }
+            None => Ok(serde_json::json!({ "token": serde_json::Value::Null, "paths": [] })),
+        }
+    })
+}
+
+/// 3.3.0：用 OsRng 生成 64 字节随机文件密钥并原子写入目标路径。
+/// 目标路径必须来自对话框令牌（`dialog_pick_key_file_save`）；写临时文件 →
+/// fsync → rename，临时名随机且独占创建；Unix 权限 0600；文件夹不落日志。
+pub(crate) fn write_key_file(path: &str) -> Result<(), String> {
+    use rand::RngCore;
+    ensure_local_path(path)?;
+    let target = Path::new(path);
+    if target.is_dir() {
+        return Err("目标路径是目录，无法写入密钥文件".into());
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or("无效的密钥文件路径")?;
+    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
+        if name.is_empty() {
+            return Err("无效的密钥文件路径".into());
+        }
+    } else {
+        return Err("无效的密钥文件路径".into());
+    }
+    if !parent.is_dir() {
+        return Err("目标目录不存在".into());
+    }
+    let mut key = zeroize::Zeroizing::new([0u8; 64]);
+    rand::rngs::OsRng.fill_bytes(key.as_mut());
+    // 3.3.0（V-32）：复用共享加固原子写入（临时文件 + fsync + rename）
+    crate::secure_fs::write_atomic(target, key.as_ref())
+        .map_err(|e| format!("保存密钥文件失败: {}", e))
+}
+
+/// 3.3.0：核验保存令牌后生成随机密钥文件；返回 { path, token }（新令牌可直接
+/// 传给 enable_file_key_2fa，免去用户再次手工选择刚生成的文件）。
+pub async fn generate_key_file(
+    token: Option<String>,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    catch("generate_key_file", || {
+        let token = token.ok_or("缺少对话框令牌（请通过保存对话框选择位置）")?;
+        verify_dialog_paths(&token, std::slice::from_ref(&path))?;
+        write_key_file(&path)?;
+        let fresh = register_dialog_paths(vec![path.clone()])?;
+        Ok(serde_json::json!({ "path": path, "token": fresh }))
+    })
+}
+
+// ───────────────── 3.3.0：导入后擦除源文件 ─────────────────
+
+/// 仅对「成功导入并已落盘」的源路径调用 DoD 7-pass 擦除。
+/// 仅普通文件：符号链接 / 目录 / 特殊文件 / 远程路径一律跳过并给出告警；
+/// 擦除失败只返回告警，不影响已入库数据。
+pub(crate) fn wipe_imported_files(paths: &[String]) -> (usize, Vec<String>) {
+    let mut wiped = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+    for p in paths {
+        if crate::single_instance::is_remote_or_device_path(p) {
+            warnings.push(format!("跳过远程/设备路径: {}", p));
+            continue;
+        }
+        let path = Path::new(p);
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => {
+                warnings.push(format!("跳过非普通文件: {}", p));
+                continue;
+            }
+            Err(e) => {
+                warnings.push(format!("无法读取源文件状态 {}: {}", p, e));
+                continue;
+            }
+        }
+        match vault_core::wipe::dod_erase(path, None) {
+            Ok(()) => wiped += 1,
+            Err(e) => warnings.push(format!("擦除失败 {}: {}", p, e)),
+        }
+    }
+    (wiped, warnings)
+}
+
+/// 自底向上移除源目录树中的空目录（仅 `remove_dir`，目录非空即失败保留；
+/// 不跟随符号链接、不删除任何文件）。返回移除的目录数。
+pub(crate) fn cleanup_empty_source_dirs(root: &Path) -> usize {
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return 0;
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        dirs.push(d);
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if let Ok(m) = std::fs::symlink_metadata(&p) {
+                if m.file_type().is_dir() && !m.file_type().is_symlink() {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    let mut removed = 0usize;
+    for d in dirs {
+        if std::fs::remove_dir(&d).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 导入后擦除的总入口：文件擦除 + 源目录空目录清理（仅设置开启时调用）。
+pub(crate) fn wipe_after_import(
+    files: &[String],
+    folder_roots: &[String],
+) -> (usize, usize, Vec<String>) {
+    let (wiped, mut warnings) = wipe_imported_files(files);
+    let mut removed_dirs = 0usize;
+    for root in folder_roots {
+        if crate::single_instance::is_remote_or_device_path(root) {
+            continue;
+        }
+        removed_dirs += cleanup_empty_source_dirs(Path::new(root));
+    }
+    if !warnings.is_empty() && warnings.len() > 20 {
+        let extra = warnings.len() - 20;
+        warnings.truncate(20);
+        warnings.push(format!("…… 其余 {} 条告警已省略", extra));
+    }
+    (wiped, removed_dirs, warnings)
 }
 
 // ───────────────── 文件导入 ─────────────────
@@ -701,21 +862,42 @@ pub async fn import_files_batch(
         // 2.8.2（H2）：令牌核验（消费式）
         let token = token.ok_or("缺少对话框令牌（请通过「导入文件」对话框选择）")?;
         verify_dialog_paths(&token, &src_paths)?;
-        let mut guard = lock_vault(state)?;
-        let vault = guard.as_mut().ok_or("保险柜未打开")?;
-        let (ok, fail, errors) = vault
-            .import_files_batch(
-                &src_paths,
-                &dest_base,
-                Some(&make_progress_fn(
-                    "import-progress",
-                    "filesDone",
-                    "filesTotal",
-                )),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(serde_json::json!({ "ok": ok, "fail": fail, "errors": errors }))
+        // 3.3.0：导入期间持锁，擦除源文件放到释放保险柜锁之后（7-pass 可能很慢，
+        // 不能阻塞其他命令）；仅擦除成功导入的普通文件。
+        let report = {
+            let mut guard = lock_vault(state)?;
+            let vault = guard.as_mut().ok_or("保险柜未打开")?;
+            vault
+                .import_files_batch_report(
+                    &src_paths,
+                    &dest_base,
+                    Some(&make_progress_fn(
+                        "import-progress",
+                        "filesDone",
+                        "filesTotal",
+                    )),
+                    None,
+                )
+                .map_err(|e| e.to_string())?
+        };
+        let mut wiped = 0usize;
+        let mut wipe_dirs = 0usize;
+        let mut wipe_warnings: Vec<String> = Vec::new();
+        if crate::settings::load_effective().wipe_source_after_import && !report.imported.is_empty()
+        {
+            let (w, d, warns) = wipe_after_import(&report.imported, &[]);
+            wiped = w;
+            wipe_dirs = d;
+            wipe_warnings = warns;
+        }
+        Ok(serde_json::json!({
+            "ok": report.ok,
+            "fail": report.fail,
+            "errors": report.errors,
+            "wiped": wiped,
+            "wipeDirs": wipe_dirs,
+            "wipeWarnings": wipe_warnings,
+        }))
     })
     .await
 }
@@ -729,20 +911,41 @@ pub async fn import_folder(
     run_blocking(&state, "import_folder", move |state| {
         let token = token.ok_or("缺少对话框令牌（请通过「导入文件夹」对话框选择）")?;
         verify_dialog_paths(&token, std::slice::from_ref(&src_folder))?;
-        let mut guard = lock_vault(state)?;
-        let vault = guard.as_mut().ok_or("保险柜未打开")?;
-        let (ok, fail, skipped) = vault
-            .import_folder(
-                Path::new(&src_folder),
-                &dest_base,
-                Some(&make_progress_fn(
-                    "import-progress",
-                    "filesDone",
-                    "filesTotal",
-                )),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(serde_json::json!({ "ok": ok, "fail": fail, "skippedSymlinks": skipped }))
+        let report = {
+            let mut guard = lock_vault(state)?;
+            let vault = guard.as_mut().ok_or("保险柜未打开")?;
+            vault
+                .import_folder_report(
+                    Path::new(&src_folder),
+                    &dest_base,
+                    Some(&make_progress_fn(
+                        "import-progress",
+                        "filesDone",
+                        "filesTotal",
+                    )),
+                )
+                .map_err(|e| e.to_string())?
+        };
+        let mut wiped = 0usize;
+        let mut wipe_dirs = 0usize;
+        let mut wipe_warnings: Vec<String> = Vec::new();
+        // 3.3.0（V-26）：即使导入的是空文件夹 / 仅空目录，也执行空源目录清理
+        if crate::settings::load_effective().wipe_source_after_import {
+            let roots = vec![src_folder.clone()];
+            let (w, d, warns) = wipe_after_import(&report.imported_files, &roots);
+            wiped = w;
+            wipe_dirs = d;
+            wipe_warnings = warns;
+        }
+        Ok(serde_json::json!({
+            "ok": report.ok,
+            "fail": report.fail,
+            "skippedSymlinks": report.skipped,
+            "errors": report.errors,
+            "wiped": wiped,
+            "wipeDirs": wipe_dirs,
+            "wipeWarnings": wipe_warnings,
+        }))
     })
     .await
 }
@@ -767,90 +970,102 @@ pub async fn import_dropped_paths(
         }
         // 2.8.2（H2）：核验拖放载荷
         take_dropped_paths_matches(&paths)?;
-        let mut guard = lock_vault(state)?;
-        let vault = guard.as_mut().ok_or("保险柜未打开")?;
+        let (imported_files, imported_folders, errors, files_to_wipe, vault_files) = {
+            let mut guard = lock_vault(state)?;
+            let vault = guard.as_mut().ok_or("保险柜未打开")?;
 
-        let mut imported_files: Vec<String> = Vec::new();
-        let mut imported_folders: Vec<String> = Vec::new();
-        let mut errors: Vec<String> = Vec::new();
-        let mut dir_paths: Vec<String> = Vec::new();
-        let mut file_paths: Vec<String> = Vec::new();
+            let mut imported_files: Vec<String> = Vec::new();
+            let mut imported_folders: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            let mut files_to_wipe: Vec<String> = Vec::new();
+            let mut dir_paths: Vec<String> = Vec::new();
+            let mut file_paths: Vec<String> = Vec::new();
 
-        // 2.4.1 新功能：拖入的 .lyt/.vault 是保险柜文件而非待加密文件 —— 分流处理，
-        // 由前端走「打开保险柜」流程，这里直接跳过（不导入、不报错）。
-        // 2.8.2（M8 补充）：magic 探测本身即文件打开，远程/设备路径先被守卫拦截。
-        let (vault_files, normal_paths): (Vec<String>, Vec<String>) =
-            paths.into_iter().partition(|p| {
+            // 2.4.1 新功能：拖入的 .lyt/.vault 是保险柜文件而非待加密文件 —— 分流处理，
+            // 由前端走「打开保险柜」流程，这里直接跳过（不导入、不报错）。
+            // 2.8.2（M8 补充）：magic 探测本身即文件打开，远程/设备路径先被守卫拦截。
+            let (vault_files, normal_paths): (Vec<String>, Vec<String>) =
+                paths.into_iter().partition(|p| {
+                    let path = Path::new(p);
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("lyt") || s.eq_ignore_ascii_case("vault"))
+                        .unwrap_or(false);
+                    ext && !crate::single_instance::is_remote_or_device_path(p)
+                        && vault_core::is_vault_file(path)
+                });
+
+            for p in &normal_paths {
                 let path = Path::new(p);
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("lyt") || s.eq_ignore_ascii_case("vault"))
-                    .unwrap_or(false);
-                ext && !crate::single_instance::is_remote_or_device_path(p)
-                    && vault_core::is_vault_file(path)
-            });
-
-        for p in &normal_paths {
-            let path = Path::new(p);
-            if path.is_dir() {
-                dir_paths.push(p.clone());
-            } else if path.is_file() {
-                file_paths.push(p.clone());
-            } else {
-                errors.push(format!("跳过 '{}': 不是有效文件或目录", p));
+                if path.is_dir() {
+                    dir_paths.push(p.clone());
+                } else if path.is_file() {
+                    file_paths.push(p.clone());
+                } else {
+                    errors.push(format!("跳过 '{}': 不是有效文件或目录", p));
+                }
             }
-        }
 
-        // 2.8.1（性能）：文件走单次批量导入 —— 旧实现每文件一次 import_file =
-        // 每文件一次完整索引落盘（9 次 fsync + 8×索引体积写放大），拖入 50 个
-        // 文件 ≈ 450 次 fsync；批量后只有 1 次保存。
-        if !file_paths.is_empty() {
-            match vault.import_files_batch(&file_paths, &dest_base, None, None) {
-                Ok((ok, fail, batch_errors)) => {
-                    if fail == 0 {
-                        imported_files = file_paths;
-                    } else {
-                        // 部分失败：成功的文件名单保留（可安全删除源文件的仅限
-                        // 成功项），失败明细进 errors —— 旧实现整体置空导致
-                        // 用户一个源文件都不敢删
-                        imported_files = file_paths
-                            .iter()
-                            .filter(|p| {
-                                let name = Path::new(p)
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                let prefix = name + ":";
-                                !batch_errors.iter().any(|e| e.starts_with(&prefix))
-                            })
-                            .cloned()
-                            .collect();
-                        errors.push(format!("文件批量导入：成功 {} 个，失败 {} 个", ok, fail));
-                        for e in &batch_errors {
-                            errors.push(format!("  {}", e));
+            // 3.3.0：使用带成功清单的报告式导入 —— 擦除源文件仅针对成功项
+            if !file_paths.is_empty() {
+                match vault.import_files_batch_report(&file_paths, &dest_base, None, None) {
+                    Ok(report) => {
+                        if report.fail == 0 {
+                            imported_files = file_paths;
+                        } else {
+                            imported_files = report.imported.clone();
+                            errors.push(format!(
+                                "文件批量导入：成功 {} 个，失败 {} 个",
+                                report.ok, report.fail
+                            ));
+                            for e in &report.errors {
+                                errors.push(format!("  {}", e));
+                            }
+                        }
+                        files_to_wipe.extend(report.imported);
+                    }
+                    Err(e) => errors.push(format!("文件批量导入失败: {}", e)),
+                }
+            }
+            for p in &dir_paths {
+                match vault.import_folder_report(Path::new(p), &dest_base, None) {
+                    Ok(report) => {
+                        imported_folders.push(p.clone());
+                        files_to_wipe.extend(report.imported_files);
+                        if report.fail > 0 {
+                            errors.push(format!("文件夹 '{}'：{} 个文件导入失败", p, report.fail));
+                        }
+                        if report.skipped > 0 {
+                            errors.push(format!(
+                                "文件夹 '{}'：跳过 {} 个符号链接（成功 {} 个）",
+                                p, report.skipped, report.ok
+                            ));
                         }
                     }
+                    Err(e) => errors.push(format!("文件夹 '{}': {}", p, e)),
                 }
-                Err(e) => errors.push(format!("文件批量导入失败: {}", e)),
             }
-        }
-        for p in &dir_paths {
-            match vault.import_folder(Path::new(p), &dest_base, None) {
-                Ok((ok, fail, skipped)) => {
-                    imported_folders.push(p.clone());
-                    if fail > 0 {
-                        errors.push(format!("文件夹 '{}'：{} 个文件导入失败", p, fail));
-                    }
-                    if skipped > 0 {
-                        errors.push(format!(
-                            "文件夹 '{}'：跳过 {} 个符号链接（成功 {} 个）",
-                            p, skipped, ok
-                        ));
-                    }
-                }
-                Err(e) => errors.push(format!("文件夹 '{}': {}", p, e)),
-            }
+            (
+                imported_files,
+                imported_folders,
+                errors,
+                files_to_wipe,
+                vault_files,
+            )
+        };
+
+        // 3.3.0：擦除源文件（默认关闭）—— 保险柜锁已释放，7-pass 不阻塞其他操作
+        let mut wipe_dirs = 0usize;
+        let mut wipe_warnings: Vec<String> = Vec::new();
+        let mut wiped = 0usize;
+        if crate::settings::load_effective().wipe_source_after_import
+            && (!files_to_wipe.is_empty() || !imported_folders.is_empty())
+        {
+            let (w, d, warns) = wipe_after_import(&files_to_wipe, &imported_folders);
+            wiped = w;
+            wipe_dirs = d;
+            wipe_warnings = warns;
         }
 
         let mut parts = Vec::new();
@@ -870,6 +1085,9 @@ pub async fn import_dropped_paths(
             "summary": summary,
             "files": imported_files,
             "folders": imported_folders,
+            "wiped": wiped,
+            "wipeDirs": wipe_dirs,
+            "wipeWarnings": wipe_warnings,
         });
         // 2.4.1：把识别出的保险柜文件带回给前端（触发打开流程）
         if !vault_files.is_empty() {
@@ -1205,6 +1423,10 @@ pub async fn get_file_info(
 /// 超大文件直接提示提取后查看，避免一次性占用数百 MB 内存。
 const MAX_PREVIEW_SIZE: u64 = 64 * 1024 * 1024;
 
+/// 3.3.0（V-19）：文本编辑上限 4 MiB —— 与主界面编辑器（4 MB）及 egui
+/// EDIT_MAX=4 MiB 保持一致；预览仍允许到 64 MiB（只读）。
+const MAX_EDIT_SIZE: u64 = 4 * 1024 * 1024;
+
 /// 2.4.1（P0-4）：返回 base64 字符串而不是 Vec<u8>。
 /// Tauri 1.x 把 Vec<u8> 序列化成 JSON 数字数组（每字节一个数字 + 逗号），
 /// 预览一张 5MB 图片实际要在 IPC 上传输几十 MB 的 JSON 文本；
@@ -1215,8 +1437,9 @@ pub async fn load_file_content(state: Arc<AppState>, vpath: String) -> Result<St
         use base64::Engine;
         let mut guard = lock_vault(state)?;
         let vault = guard.as_mut().ok_or("保险柜未打开")?;
+        // 3.3.0（V-18）：只读借用索引缓存，避免每次预览深拷贝整份索引
         let size = {
-            let index = vault.load_index().map_err(|e| e.to_string())?;
+            let index = vault.index_ref().map_err(|e| e.to_string())?;
             index
                 .files
                 .get(&vpath)
@@ -1308,16 +1531,17 @@ pub async fn update_file_content(
     run_blocking(&state, "update_file_content", move |state| {
         use base64::Engine;
         // 2.8.2（L7）：解码**前**按 base64 长度估算解码后大小并拒绝 ——
-        // 旧实现先解码后限长，超大参数在解码期就完成 OOM 式分配
-        if content_b64.len() / 4 * 3 > MAX_PREVIEW_SIZE as usize {
-            return Err("内容过大：文本编辑上限 64 MB".into());
+        // 旧实现先解码后限长，超大参数在解码期就完成 OOM 式分配。
+        // 3.3.0（V-19）：统一按 4 MiB 文本编辑上限校验（与 UI/GUI 一致）
+        if content_b64.len() / 4 * 3 > MAX_EDIT_SIZE as usize {
+            return Err("内容过大：文本编辑上限 4 MB".into());
         }
         let data = base64::engine::general_purpose::STANDARD
             .decode(content_b64.as_bytes())
             .map_err(|e| format!("内容编码无效: {}", e))?;
-        if data.len() as u64 > MAX_PREVIEW_SIZE {
+        if data.len() as u64 > MAX_EDIT_SIZE {
             vault_core::wipe::secure_wipe_vec(data);
-            return Err("内容过大：文本编辑上限 64 MB".into());
+            return Err("内容过大：文本编辑上限 4 MB".into());
         }
         let mut guard = lock_vault(state)?;
         let vault = guard.as_mut().ok_or("保险柜未打开")?;
@@ -1355,6 +1579,8 @@ pub(crate) fn load_key_file(path: &Option<String>) -> Result<Option<Vec<u8>>, St
             }
             let mut data = Vec::with_capacity(meta.len() as usize);
             if let Err(e) = (&f).take(MAX_KEY_FILE_SIZE + 1).read_to_end(&mut data) {
+                // 3.3.0（V-17）：读取失败时已读入的部分密钥字节先清零再返回
+                vault_core::wipe::secure_wipe_vec(data);
                 return Err(e.to_string());
             }
             if data.len() as u64 > MAX_KEY_FILE_SIZE {
@@ -1828,6 +2054,84 @@ pub async fn search_files(
     .await
 }
 
+/// 3.3.0：内容搜索代次 —— 每次新搜索 / 取消 / 关闭保险柜递增；
+/// 进行中的搜索每批检查代次不一致即中止（不长时间占用保险柜锁）。
+static CONTENT_SEARCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 3.3.0：取消进行中的内容搜索。
+pub async fn cancel_content_search() -> Result<(), String> {
+    CONTENT_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
+}
+
+/// 3.3.0：文本内容搜索（按需解密、不落盘、不建索引）。
+/// 候选：文本扩展名白名单 + 单文件 ≤ 2 MiB；每 8 个候选一批获取保险柜锁，
+/// 批间检查取消代次 —— 不长时间阻塞其他命令；明文只在单文件 Zeroizing 缓冲中。
+pub async fn search_contents(
+    state: Arc<AppState>,
+    query: String,
+    limit: Option<u32>,
+) -> Result<Vec<vault_core::ContentSearchHit>, String> {
+    run_blocking(&state, "search_contents", move |state| {
+        use std::sync::atomic::Ordering;
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        if q.chars().count() > 256 {
+            return Err("搜索词过长（上限 256 字符）".into());
+        }
+        let limit = limit.unwrap_or(200).clamp(1, 1000) as usize;
+        let my_gen = CONTENT_SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let candidates: Vec<String> = {
+            let guard = lock_vault(state)?;
+            let vault = guard.as_ref().ok_or("保险柜未打开")?;
+            vault
+                .content_search_candidates()
+                .into_iter()
+                .map(|(vp, _, _)| vp)
+                .collect()
+        };
+        let total = candidates.len();
+        let mut scanned = 0usize;
+        let mut hits: Vec<vault_core::ContentSearchHit> = Vec::new();
+        for chunk in candidates.chunks(8) {
+            if CONTENT_SEARCH_GEN.load(Ordering::SeqCst) != my_gen {
+                return Err("搜索已取消".into());
+            }
+            {
+                let mut guard = lock_vault(state)?;
+                let vault = match guard.as_mut() {
+                    Some(v) => v,
+                    None => return Err("保险柜未打开".into()),
+                };
+                for vp in chunk {
+                    if hits.len() >= limit {
+                        break;
+                    }
+                    scanned += 1;
+                    match vault.search_file_content(vp, &q) {
+                        Ok(Some(h)) => hits.push(h),
+                        Ok(None) => {}
+                        Err(_) => {}
+                    }
+                }
+            }
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        // 审计只记统计（扫描数/命中数），不写查询词与片段
+        if let Ok(mut guard) = lock_vault(state) {
+            if let Some(vault) = guard.as_mut() {
+                vault.log_content_search(scanned.min(total), hits.len());
+            }
+        }
+        Ok(hits)
+    })
+    .await
+}
+
 /// 2.8.0：读取保险柜内部审计日志（链式 HMAC 保护，倒序，最新在前）。
 pub async fn get_audit_log(
     state: Arc<AppState>,
@@ -2042,6 +2346,8 @@ pub fn system_lock_vault(state: &Arc<AppState>) -> Result<(), String> {
         Ok(())
     })?;
     crate::clipboard_guard::stop();
+    // 3.3.0：取消进行中的内容搜索
+    CONTENT_SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _ = crate::bridge::emit("vault-locked", ());
     Ok(())
 }
@@ -2288,5 +2594,69 @@ mod tests {
         assert!(ensure_local_path(r"\\.\PhysicalDrive0").is_err());
         assert!(ensure_local_path(r"C:\data\v.lyt").is_ok());
         assert!(ensure_local_path(r"\\?\C:\data\v.lyt").is_ok());
+    }
+
+    fn tmp_test_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "lynvault-cmd-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn write_key_file_writes_64_random_bytes_and_replaces() {
+        let dir = tmp_test_dir("keyfile");
+        let target = dir.join("k.key");
+        let p = target.to_string_lossy().to_string();
+        write_key_file(&p).expect("生成密钥文件失败");
+        let first = std::fs::read(&target).unwrap();
+        assert_eq!(first.len(), 64);
+        // 再写一次：覆盖为新的 64 字节随机内容（不残留旧内容 / 不追加）
+        write_key_file(&p).expect("覆盖密钥文件失败");
+        let second = std::fs::read(&target).unwrap();
+        assert_eq!(second.len(), 64);
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wipe_imported_files_wipes_regular_and_refuses_directory() {
+        let dir = tmp_test_dir("wipe");
+        let f = dir.join("plain.txt");
+        std::fs::write(&f, b"secret-data").unwrap();
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (wiped, warnings) = wipe_imported_files(&[
+            f.to_string_lossy().to_string(),
+            sub.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(wiped, 1, "普通文件应被擦除");
+        assert!(!f.exists(), "擦除成功后源文件应被删除");
+        assert!(sub.exists(), "目录不应被当作文件擦除");
+        assert_eq!(warnings.len(), 1, "目录应作为告警跳过");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_empty_source_dirs_removes_only_empty_dirs() {
+        let dir = tmp_test_dir("cleanup");
+        let keep = dir.join("keep");
+        let empty_nested = keep.join("empty").join("deeper");
+        std::fs::create_dir_all(&empty_nested).unwrap();
+        let with_file = dir.join("withfile");
+        std::fs::create_dir_all(&with_file).unwrap();
+        std::fs::write(with_file.join("a.txt"), b"x").unwrap();
+        let removed = cleanup_empty_source_dirs(&dir);
+        assert!(removed >= 1);
+        assert!(with_file.exists(), "含文件的目录必须保留");
+        assert!(!empty_nested.exists(), "空目录应被移除");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

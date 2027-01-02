@@ -1,5 +1,5 @@
-// LynVault 3.0.0 - Tauri 2 Frontend
-// 等 Tauri 注入完毕再执行
+// LynVault 3.3.0 主界面脚本（wry + tao 自封壳 + IPC 白名单桥接）
+// 通过 tauri-shim.js 提供的 __TAURI__ 兼容子集调用后端命令
 let invoke, tauriOpen, tauriSave;
 
 function initTauri() {
@@ -79,12 +79,14 @@ const state = {
     currentFolder: '/',
     selectedItems: [],
     searchMode: false, // 2.8.0：当前列表为搜索结果（清空搜索或导航后恢复目录视图）
+    searchContentMode: false, // 3.3.0：搜索框当前搜文件内容（否则搜文件名）
+    _anchorVpath: null, // 3.3.0：Shift 范围选择的锚点条目
 };
 
 // ───────────────── 2.8.0：设置（持久化） ─────────────────
 let settingsEnabled = false;
 // 3.0.0：默认主题 = vivid（图标配色）；未启用持久化 / 关闭持久化时还原到这份默认
-const DEFAULT_SETTINGS = { theme: 'vivid', autolock_minutes: 2, window_width: 1024, window_height: 675, anti_screenshot: true };
+const DEFAULT_SETTINGS = { theme: 'vivid', autolock_minutes: 2, window_width: 1024, window_height: 675, anti_screenshot: true, wipe_source_after_import: false };
 let appSettings = { ...DEFAULT_SETTINGS };
 
 async function loadSettings() {
@@ -173,8 +175,14 @@ function toggleUI(open) {
         $('path-input').value = '/';
         // 2.8.0：清空搜索状态
         state.searchMode = false;
+        if (state.searchContentMode) cancelContentSearch();
+        state.searchContentMode = false;
+        state._anchorVpath = null;
+        if (typeof _searchSeq !== 'undefined') _searchSeq++;
         const si = $('search-input');
         if (si) si.value = '';
+        const smb = $('btn-search-mode');
+        if (smb) { smb.classList.remove('active'); smb.textContent = '搜内容'; }
         // 2.8.0：关闭后停掉空闲计时（等下次开柜再启动）
         if (_idleTimer) { clearTimeout(_idleTimer); _idleTimer = null; }
     } else {
@@ -398,7 +406,7 @@ function showDialog(title, bodyHtml, buttons, wide, cls) {
     if (!$('startup-dialog').classList.contains('hidden')) {
         $('overlay').onclick = null;
     } else {
-        $('overlay').onclick = hideDialog;
+        $('overlay').onclick = requestHideDialog;
     }
     $('overlay').classList.remove('hidden');
     $('dialog').classList.remove('hidden');
@@ -496,6 +504,22 @@ function escapeAttr(s) {
     return escapeHtml(s);
 }
 
+// 3.3.0（V-30）：文本预览/编辑器是否存在未保存修改（只读态或无 textarea 视为干净）
+function _hasDirtyTextEditor() {
+    const ta = document.querySelector('#dialog-body textarea.txt-editor');
+    return !!(ta && !ta.readOnly && ta.value !== ta.dataset.original);
+}
+
+// 3.3.0（V-30）：Esc / 遮罩等隐式关闭入口 —— 存在未保存编辑时阻止关闭并提示；
+// 显式「关闭」按钮仍直接 hideDialog（用户明确放弃修改）。
+function requestHideDialog() {
+    if (_hasDirtyTextEditor()) {
+        setStatus('有未保存的编辑：请先点击「保存」，或点击「关闭」放弃修改');
+        return;
+    }
+    hideDialog();
+}
+
 // 2.8.1：当前对话框的取消回调（showInput 注册）。遮罩点击触发的 hideDialog
 // 现在会触发它 —— 修复启动密码框阶段点遮罩导致 _startupProcessing 卡死的软锁死
 let _activeCancelHandler = null;
@@ -507,14 +531,97 @@ let _activeCancelHandler = null;
 // 确保启动弹窗流程的状态标志 (_startupProcessing) 总能被重置。
 // R2 修复：密码错误时调用 onInlineError 而非 showError，
 // 在密码框下方显示错误，不销毁密码输入框 DOM，让用户可重试。
+// ───────────────── 3.3.0：口令生成器与强度提示 ─────────────────
+// 使用 WebCrypto CSPRNG（crypto.getRandomValues）+ 拒绝采样避免取模偏差；
+// 强度按字符集池大小估算熵（长度 × log2(池大小)）：<60 弱 / 60-80 中 / ≥80 强。
+function _randBelow(max) {
+    const limit = Math.floor(0x100000000 / max) * max;
+    const buf = new Uint32Array(1);
+    for (;;) {
+        crypto.getRandomValues(buf);
+        if (buf[0] < limit) return buf[0] % max;
+    }
+}
+
+function generateStrongPassword(len) {
+    len = Math.max(12, len || 24);
+    // 避开易混淆字符 0/O/1/l/I
+    const sets = ['abcdefghijkmnpqrstuvwxyz', 'ABCDEFGHJKLMNPQRSTUVWXYZ', '23456789', '!@#$%^&*-_=+?'];
+    const all = sets.join('');
+    const chars = sets.map(set => set[_randBelow(set.length)]);
+    while (chars.length < len) chars.push(all[_randBelow(all.length)]);
+    for (let i = chars.length - 1; i > 0; i--) {
+        const j = _randBelow(i + 1);
+        [chars[i], chars[j]] = [chars[j], chars[i]];
+    }
+    return chars.join('');
+}
+
+function passwordEntropyBits(pw) {
+    if (!pw) return 0;
+    let pool = 0;
+    if (/[a-z]/.test(pw)) pool += 26;
+    if (/[A-Z]/.test(pw)) pool += 26;
+    if (/[0-9]/.test(pw)) pool += 10;
+    if (/[^A-Za-z0-9]/.test(pw)) pool += 33;
+    if (!pool) return 0;
+    return Math.round([...pw].length * Math.log2(pool));
+}
+
+function passwordStrengthInfo(pw) {
+    const bits = passwordEntropyBits(pw);
+    if (!pw) return { label: '', color: '#8a94a6', width: '0%', bits: 0 };
+    if (bits < 60) return { label: '弱', color: '#d64545', width: '33%', bits };
+    if (bits < 80) return { label: '中', color: '#c98a1b', width: '66%', bits };
+    return { label: '强', color: '#2e9e5b', width: '100%', bits };
+}
+
+function pwToolsHtml() {
+    return '<div class="pw-tools">' +
+        '<button type="button" class="pw-gen" data-pw-gen>🎲 生成强密码</button>' +
+        '<span class="pw-strength-text" data-pw-text></span>' +
+        '<div class="pw-strength-track"><div class="pw-strength-fill" data-pw-fill></div></div>' +
+        '</div>';
+}
+
+function attachPwTools(inputEl) {
+    if (!inputEl) return;
+    const scope = inputEl.parentElement || document;
+    const tools = scope.querySelector('.pw-tools');
+    if (!tools) return;
+    const btn = tools.querySelector('[data-pw-gen]');
+    const text = tools.querySelector('[data-pw-text]');
+    const fill = tools.querySelector('[data-pw-fill]');
+    const update = () => {
+        const info = passwordStrengthInfo(inputEl.value);
+        if (fill) { fill.style.width = info.width; fill.style.background = info.color; }
+        if (text) {
+            text.textContent = inputEl.value ? `强度：${info.label}（约 ${info.bits} 位熵）` : '';
+            text.style.color = info.color;
+        }
+    };
+    if (btn) btn.onclick = () => {
+        inputEl.value = generateStrongPassword(24);
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        update();
+        inputEl.focus();
+    };
+    inputEl.addEventListener('input', update);
+    update();
+}
+
 // Q7 修复：密码错误时清空输入框，避免用户直接点确定又错一次
-function showInput(title, label, defaultValue, callback, isPassword, onCancel) {
+function showInput(title, label, defaultValue, callback, isPassword, onCancel, opts) {
     const type = isPassword ? 'password' : 'text';
     // M4 修复：转义 label 和 defaultValue，防止 XSS
     // N3 修复：callback 返回 false 时不关闭对话框（密码错误可重试）
     const ac = isPassword ? 'new-password' : 'off';
+    // 3.3.0：opts.generate = true 时附加「生成强密码」按钮与强度条
+    const gen = !!(opts && opts.generate);
     showDialog(title,
-        `<label>${escapeHtml(label)}</label><input type="${type}" id="dlg-input" autocomplete="${ac}" value="${escapeAttr(defaultValue || '')}"><div id="dlg-input-error" style="color:#ff6666;font-size:12px;margin-top:4px;min-height:14px;"></div>` +
+        `<label>${escapeHtml(label)}</label><input type="${type}" id="dlg-input" autocomplete="${ac}" value="${escapeAttr(defaultValue || '')}">` +
+        (gen ? pwToolsHtml() : '') +
+        `<div id="dlg-input-error" style="color:#ff6666;font-size:12px;margin-top:4px;min-height:14px;"></div>` +
         // 2.8.0：开锁前提示位（get_lock_info 异步填充失败尝试次数）
         `<div id="dlg-lock-hint" style="color:#8a6d1a;font-size:12px;margin-top:2px;min-height:0;"></div>`,
         [
@@ -525,6 +632,7 @@ function showInput(title, label, defaultValue, callback, isPassword, onCancel) {
     // 2.8.1：注册取消回调 —— 遮罩点击关对话框时同样触发（回调内部自带
     // 重置 _startupProcessing / 重弹启动窗的逻辑）
     _activeCancelHandler = onCancel || null;
+    if (gen) attachPwTools($('dlg-input'));
     setTimeout(() => { const inp = $('dlg-input'); if (inp) { inp.focus(); inp.select(); } }, 50);
 }
 
@@ -815,6 +923,27 @@ function bindListDelegation() {
 }
 
 function selectItem(el, e) {
+    const items = Array.from(document.querySelectorAll('#file-list .file-item'));
+    // 3.3.0：Shift+点击范围选择（锚点 = 上次普通/加选点击的条目）
+    if (e.shiftKey && state._anchorVpath) {
+        const a = items.findIndex(x => x.dataset.vpath === state._anchorVpath);
+        const b = items.indexOf(el);
+        if (a >= 0 && b >= 0) {
+            if (!e.ctrlKey && !e.metaKey) {
+                items.forEach(d => d.classList.remove('selected'));
+                state.selectedItems = [];
+            }
+            const [lo, hi] = a <= b ? [a, b] : [b, a];
+            for (let i = lo; i <= hi; i++) {
+                const d = items[i];
+                d.classList.add('selected');
+                const item = { vpath: d.dataset.vpath, type: d.dataset.type, name: d.dataset.name };
+                if (!state.selectedItems.some(x => x.vpath === item.vpath)) state.selectedItems.push(item);
+            }
+            setStatus(`已选中 ${state.selectedItems.length} 个项目`);
+            return;
+        }
+    }
     if (!e.ctrlKey && !e.metaKey) {
         document.querySelectorAll('.file-item.selected').forEach(d => d.classList.remove('selected'));
         state.selectedItems = [];
@@ -826,6 +955,7 @@ function selectItem(el, e) {
     } else {
         state.selectedItems = state.selectedItems.filter(s => s.vpath !== item.vpath);
     }
+    state._anchorVpath = el.dataset.vpath;
     const count = state.selectedItems.length;
     setStatus(count > 0 ? `已选中 ${count} 个项目` : '就绪');
 }
@@ -898,6 +1028,9 @@ async function listFolder(folder) {
         showError('无效的目录路径');
         return;
     }
+    // 3.3.0（V-10）：目录导航会使进行中的搜索/内容搜索结果失效
+    _searchSeq++;
+    if (state.searchContentMode) cancelContentSearch();
     const seq = ++_folderSeq;
     try {
         const raw = await invoke('list_folder', { folder: norm });
@@ -948,6 +1081,11 @@ async function createVault() {
             showInlineInputError('密码不能为空');
             return false;
         }
+        // 3.3.0（V-03）：前端先校验长度，避免无效请求浪费一次性保存令牌
+        if ([...pwd].length < 12) {
+            showInlineInputError('密码长度至少 12 位');
+            return false;
+        }
         try {
             await invoke('create_vault', { path: filePath, password: pwd, keyFilePath: null, token: saveToken });
             toggleUI(true);
@@ -958,7 +1096,7 @@ async function createVault() {
             showInlineInputError(String(e));
             return false; // R2 修复：内联错误，保留密码框重试
         }
-    }, true);
+    }, true, null, { generate: true });
 }
 
 async function openVault() {
@@ -1012,17 +1150,32 @@ async function importFiles() {
             destBase: state.currentFolder,
         }));
         await listFolder(state.currentFolder);
-        setStatus(res.fail > 0
+        setStatus((res.fail > 0
             ? `导入完成: 成功 ${res.ok} 个，失败 ${res.fail} 个`
-            : `导入完成: ${res.ok} 个文件`);
+            : `导入完成: ${res.ok} 个文件`) + wipeSummarySuffix(res));
         if (res.fail > 0 && res.errors && res.errors.length) {
             showInlineListError(`以下 ${res.fail} 个文件导入失败：`, res.errors);
         }
+        showWipeWarnings(res);
     } catch (e) {
         showError(String(e));
         await listFolder(state.currentFolder);
     } finally {
         setBusy(false);
+    }
+}
+
+// 3.3.0：导入结果中的源文件擦除摘要（未开启擦除时返回空串）
+function wipeSummarySuffix(res) {
+    if (!res || !res.wiped) return '';
+    let s = `；已擦除源文件 ${res.wiped} 个`;
+    if (res.wipeDirs) s += `、移除空目录 ${res.wipeDirs} 个`;
+    return s;
+}
+
+function showWipeWarnings(res) {
+    if (res && res.wipeWarnings && res.wipeWarnings.length) {
+        showInlineListError('源文件擦除告警（以下文件可能未完全擦除）：', res.wipeWarnings);
     }
 }
 
@@ -1049,7 +1202,8 @@ async function importFolder() {
         }));
         await listFolder(state.currentFolder);
         setStatus(`文件夹导入完成（成功 ${res.ok}，失败 ${res.fail}` +
-            (res.skippedSymlinks ? `，跳过符号链接 ${res.skippedSymlinks}` : '') + '）');
+            (res.skippedSymlinks ? `，跳过符号链接 ${res.skippedSymlinks}` : '') + '）' + wipeSummarySuffix(res));
+        showWipeWarnings(res);
     } catch (e) {
         showError(String(e));
         await listFolder(state.currentFolder);
@@ -1445,7 +1599,7 @@ async function addPartition() {
     });
     if (!alias) return;
     const pwd = await new Promise(resolve => {
-        showInput('分区密码', '输入分区密码：', '', resolve, true, () => resolve(null));
+        showInput('分区密码', '输入分区密码：', '', resolve, true, () => resolve(null), { generate: true });
     });
     if (!pwd) return;
     try {
@@ -1520,7 +1674,7 @@ function hideStartupModal() {
     $('overlay').classList.add('hidden');
     $('startup-dialog').classList.add('hidden');
     // 恢复 overlay 的正常行为
-    $('overlay').onclick = hideDialog;
+    $('overlay').onclick = requestHideDialog;
 }
 
 function showStartupModal() {
@@ -1531,6 +1685,79 @@ function showStartupModal() {
     // N9 修复：启动弹窗显示时，遮罩不绑定 hideDialog（保持不可关闭）
     $('overlay').onclick = null;
     _startupProcessing = false;
+}
+
+// 3.3.0：全局快捷键（与 egui 备用界面对齐并补全）
+// Ctrl+A 全选 / Ctrl+F 聚焦搜索 / Delete 删除 / F2 重命名 / Enter 打开 /
+// Backspace 返回上级 / Esc 清菜单·关对话框·清搜索·取消选择。
+// 输入框、对话框、启动弹窗打开、busy 期间不触发单键快捷键。
+function bindGlobalShortcuts() {
+    document.addEventListener('keydown', (e) => {
+        const t = e.target;
+        const tag = t && t.tagName;
+        const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(t && t.isContentEditable);
+        const dialogOpen = !$('dialog').classList.contains('hidden');
+        const startupOpen = !$('startup-dialog').classList.contains('hidden');
+        const key = e.key;
+
+        if (key === 'Escape') {
+            if (t && t.id === 'search-input') return; // 搜索框自行处理（清空并恢复目录）
+            if (!$('ctx-menu').classList.contains('hidden')) { hideCtxMenu(); return; }
+            if (dialogOpen) { requestHideDialog(); return; }
+            if (typing) { if (t) t.blur(); return; }
+            if (!state.vaultOpen) return;
+            if (state.searchMode) {
+                const si = $('search-input');
+                if (si) si.value = '';
+                runSearch();
+                return;
+            }
+            if (state.selectedItems.length) {
+                document.querySelectorAll('.file-item.selected').forEach(d => d.classList.remove('selected'));
+                state.selectedItems = [];
+                state._anchorVpath = null;
+                setStatus('就绪');
+            }
+            return;
+        }
+
+        if (!state.vaultOpen) return;
+        if (e.ctrlKey || e.metaKey) {
+            const k = String(key).toLowerCase();
+            if (k === 'a') {
+                if (typing || dialogOpen || startupOpen) return;
+                e.preventDefault();
+                selectAllItems();
+            } else if (k === 'f') {
+                if (dialogOpen || startupOpen) return;
+                e.preventDefault();
+                const si = $('search-input');
+                if (si) { si.focus(); si.select(); }
+            }
+            return;
+        }
+        if (typing || dialogOpen || startupOpen || e.altKey) return;
+        if (_busyCount > 0) return;
+
+        if (key === 'Delete') {
+            if (state.selectedItems.length) { e.preventDefault(); deleteSelected(); }
+        } else if (key === 'F2') {
+            if (state.selectedItems.length === 1) { e.preventDefault(); renameSelected(); }
+        } else if (key === 'Enter') {
+            if (state.selectedItems.length === 1) {
+                const sel = state.selectedItems[0];
+                e.preventDefault();
+                if (sel.type === 'folder') navigateTo(sel.vpath);
+                else viewFile(sel.vpath, sel.name);
+            }
+        } else if (key === 'Backspace') {
+            e.preventDefault();
+            if (state.currentFolder !== '/') {
+                const parent = state.currentFolder.substring(0, state.currentFolder.lastIndexOf('/')) || '/';
+                listFolder(parent);
+            }
+        }
+    });
 }
 
 function bindEvents() {
@@ -1579,6 +1806,11 @@ function bindEvents() {
     $('btn-settings').onclick = openSettings;
     // 2.8.0：搜索框
     bindSearch();
+    // 3.3.0：搜索范围切换（文件名 / 文件内容）
+    const smBtn = $('btn-search-mode');
+    if (smBtn) smBtn.onclick = toggleSearchContentMode;
+    // 3.3.0：全局键盘快捷键
+    bindGlobalShortcuts();
     // 2.8.1：列表事件委托（配合 fragment 渲染）
     bindListDelegation();
     // 2.8.0：空闲自动锁定的活动监听（mousemove 高频，noteActivity 内部节流）
@@ -1654,19 +1886,9 @@ function bindEvents() {
         showBlankMenu(e.clientX, e.clientY);
     });
 
-    // 2.3.0 新增：Ctrl+A 全选当前目录（输入框内保持原生全选文本行为）
-    document.addEventListener('keydown', (e) => {
-        if (!state.vaultOpen) return;
-        if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'a') return;
-        const tag = e.target && e.target.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-        e.preventDefault();
-        selectAllItems();
-    });
-
     // 全局点击关闭右键菜单
     document.addEventListener('click', hideCtxMenu);
-    $('overlay').onclick = hideDialog;
+    $('overlay').onclick = requestHideDialog;
 
     // ────────── 拖放导入 ──────────
     const fileList = $('file-list');
@@ -1727,10 +1949,14 @@ function bindEvents() {
 
                     // 2.4.1：后端会把误拖入的保险柜文件分流出来（不导入）
                     let summary = res.summary || '拖放导入完成';
+                    summary += wipeSummarySuffix(res);
                     if (res.vault_files && res.vault_files.length > 0) {
                         summary += `\n已跳过 ${res.vault_files.length} 个保险柜文件（不能嵌套导入，请先关闭当前保险柜再打开它）`;
                     }
                     setStatus(summary);
+                    if (res.wipeWarnings && res.wipeWarnings.length) {
+                        showInlineListError('源文件擦除告警（以下文件可能未完全擦除）：', res.wipeWarnings);
+                    }
                 } else {
                     // cancel / leave
                     fileList.classList.remove('drag-over');
@@ -1888,6 +2114,7 @@ async function openSettings() {
             window_width: w,
             window_height: h,
             anti_screenshot: $('cfg-anti').checked,
+            wipe_source_after_import: $('cfg-wipe').checked,
         };
     }
 
@@ -1900,6 +2127,17 @@ async function openSettings() {
     }
 
     async function saveWithGuard(newSettings, statusMsg) {
+        // 3.3.0：首次开启「导入后擦除源文件」前的强警告确认（默认关闭）
+        if (newSettings.wipe_source_after_import && !(appSettings && appSettings.wipe_source_after_import)) {
+            const okWipe = await uiAsk(
+                '开启后，每次导入成功都会对源文件执行 DoD 7-pass 覆写并删除，源文件将无法恢复！\n\n' +
+                '· 仅擦除成功导入的普通文件；失败或跳过的项目不会被擦除\n' +
+                '· 局限：SSD / 写时复制文件系统（ZFS、Btrfs、APFS）/ 网络盘上覆写无法保证抹除物理块\n' +
+                '· 擦除会增加磁盘 I/O；擦除失败只告警，不影响已入库数据',
+                { title: '开启导入后擦除源文件', type: 'warning' }
+            );
+            if (!okWipe) return false;
+        }
         // 3.0.1（#8 前端）：保险柜打开期间降低安全等级（关防截屏 /
         // 禁用自动锁）需当前分区口令确认 —— 与后端强制验证配对
         const lowersSecurity = (!!appSettings && appSettings.anti_screenshot && !newSettings.anti_screenshot) ||
@@ -1951,6 +2189,11 @@ async function openSettings() {
         '<div class="sg-title">防截屏保护</div>' +
         `<label class="sg-check"><input type="checkbox" id="cfg-anti" ${s.anti_screenshot ? 'checked' : ''}> 开启防截屏（Win10 2004+ 完全隐藏）</label>` +
         '<div class="sg-desc">开启后本窗口不会出现在截屏 / 录屏 / 远程共享画面中；无法阻止物理拍摄。</div>' +
+        '</div>' +
+        '<div class="settings-group">' +
+        '<div class="sg-title">导入后擦除源文件</div>' +
+        `<label class="sg-check"><input type="checkbox" id="cfg-wipe" ${s.wipe_source_after_import ? 'checked' : ''}> 导入成功后对源文件执行 DoD 7-pass 安全擦除（默认关闭）</label>` +
+        '<div class="sg-desc">仅擦除成功导入的普通文件；SSD / 写时复制文件系统 / 网络盘上无法保证物理擦除；擦除失败仅告警，不影响已入库数据。</div>' +
         '</div>' +
         persistGroup +
         '<div id="cfg-error" style="color:#c73f5b;font-size:12px;min-height:14px;margin-top:4px;"></div>',
@@ -2010,6 +2253,7 @@ async function changePassword() {
     showDialog('修改保险柜密码',
         `<label>当前密码：</label><input type="password" id="cp-current">` +
         `<label>新密码（至少 12 位）：</label><input type="password" id="cp-new">` +
+        pwToolsHtml() +
         `<label>确认新密码：</label><input type="password" id="cp-new2">` +
         `<div id="cp-error" style="color:#ff6666;font-size:12px;min-height:14px;"></div>` +
         `<p class="audit-note">v5/v6 保险柜仅重写头部，瞬间完成（v5 会同时升级为 v6）；旧格式（v4）保险柜将自动升级并全库重加密（需要一些时间）。升级后旧版本 LynVault 将无法打开该保险柜。</p>`,
@@ -2036,6 +2280,7 @@ async function changePassword() {
             { text: '取消', cls: 'btn-cancel' },
         ]
     );
+    attachPwTools($('cp-new'));
     setTimeout(() => { const el = $('cp-current'); if (el) el.focus(); }, 50);
 }
 
@@ -2167,9 +2412,76 @@ function renderSearchResults(hits) {
     setStatus(`搜索：${hits.length} 个匹配（双击进入目录 / 打开文件）`);
 }
 
+// ───────────────── 3.3.0：内容搜索（按需解密，不落盘）─────────────────
+function applySearchModeUi() {
+    const smb = $('btn-search-mode');
+    if (smb) {
+        smb.classList.toggle('active', !!state.searchContentMode);
+        smb.textContent = state.searchContentMode ? '搜内容 ✓' : '搜内容';
+    }
+    const si = $('search-input');
+    if (si) si.placeholder = state.searchContentMode ? '🔍 搜索文件内容…' : '🔍 搜索文件名…';
+}
+
+function toggleSearchContentMode() {
+    if (!state.vaultOpen) return;
+    state.searchContentMode = !state.searchContentMode;
+    // 3.3.0（V-10）：切换模式即作废旧搜索结果；离开内容模式时取消后端扫描
+    _searchSeq++;
+    if (!state.searchContentMode) cancelContentSearch();
+    applySearchModeUi();
+    const si = $('search-input');
+    if (si) {
+        si.focus();
+        if (si.value.trim()) {
+            clearTimeout(_searchDebounce);
+            runSearch();
+        }
+    }
+}
+
+async function cancelContentSearch() {
+    try { await invoke('cancel_content_search'); } catch (e) { /* 非致命 */ }
+}
+
+function renderContentSearchResults(hits) {
+    const list = $('file-list');
+    list.innerHTML = '';
+    state.selectedItems = [];
+    if (!hits || !hits.length) {
+        list.innerHTML = '<div class="empty-hint"><span>无匹配内容</span></div>';
+        setStatus('内容搜索：无匹配结果');
+        return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const h of hits) {
+        const div = document.createElement('div');
+        div.className = 'file-item content-hit';
+        div.dataset.vpath = h.vpath;
+        div.dataset.type = 'file';
+        div.dataset.name = h.name;
+        const fallbackEmoji = getIcon(h.name, false);
+        const snippet = `第 ${h.line} 行：…${escapeHtml(h.prefix)}<mark>${escapeHtml(h.matched)}</mark>${escapeHtml(h.suffix)}`;
+        div.innerHTML = `<span class="fi-icon"></span>` +
+            `<span class="fi-main"><span class="fi-name">${escapeHtml(h.name)}</span>` +
+            `<span class="fi-path">${escapeHtml(h.vpath)}</span>` +
+            `<span class="fi-snippet">${snippet}</span></span>` +
+            `<span class="fi-size">${formatSize(h.size)}</span>`;
+        const iconSpan = div.querySelector('.fi-icon');
+        applySysIcon(iconSpan, h.name, fallbackEmoji);
+        frag.appendChild(div);
+    }
+    list.appendChild(frag);
+    setStatus(`内容搜索：${hits.length} 个文件命中（双击打开；Esc 恢复目录）`);
+}
+
 async function runSearch() {
+    // 3.3.0（V-10）：任何一次搜索入口（含清空查询）都递增序号，
+    // 让仍在途的旧内容搜索响应必定过期，不会渲染到当前目录/查询上
+    const seq = ++_searchSeq;
     const q = $('search-input').value.trim();
     if (!q) {
+        if (state.searchContentMode) await cancelContentSearch();
         if (state.searchMode) {
             state.searchMode = false;
             await listFolder(state.currentFolder);
@@ -2177,27 +2489,45 @@ async function runSearch() {
         return;
     }
     if (!state.vaultOpen) return;
-    const seq = ++_searchSeq;
+    if (!state.searchContentMode) {
+        try {
+            const hits = await invoke('search_files', { query: q, limit: 200 });
+            if (seq !== _searchSeq) return; // 已有更新的查询发出，丢弃过期结果
+            state.searchMode = true;
+            renderSearchResults(hits);
+        } catch (e) {
+            if (seq === _searchSeq) showError(String(e));
+        }
+        return;
+    }
+    // 内容搜索：按需解密文本文件（扩展名白名单、≤2MB），明文不落盘
+    setStatus('正在搜索文件内容…（按需解密，不落盘）');
     try {
-        const hits = await invoke('search_files', { query: q, limit: 200 });
-        if (seq !== _searchSeq) return; // 已有更新的查询发出，丢弃过期结果
+        const hits = await invoke('search_contents', { query: q, limit: 200 });
+        if (seq !== _searchSeq) return;
         state.searchMode = true;
-        renderSearchResults(hits);
+        renderContentSearchResults(hits);
     } catch (e) {
-        if (seq === _searchSeq) showError(String(e));
+        if (seq !== _searchSeq) return;
+        const msg = String(e);
+        if (msg.includes('取消')) return; // 被新查询 / Esc / 关柜取消：静默
+        showError(msg);
     }
 }
 
 function bindSearch() {
     const input = $('search-input');
     if (!input) return;
+    applySearchModeUi();
     input.addEventListener('input', () => {
         clearTimeout(_searchDebounce);
-        _searchDebounce = setTimeout(runSearch, 300);
+        // 内容搜索较重：输入停止稍久再触发
+        _searchDebounce = setTimeout(runSearch, state.searchContentMode ? 450 : 300);
     });
     input.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             input.value = '';
+            clearTimeout(_searchDebounce);
             runSearch();
         } else if (e.key === 'Enter') {
             clearTimeout(_searchDebounce);
@@ -2262,9 +2592,9 @@ async function manageDuress() {
     showDialog('胁迫密码管理', html, buttons);
 }
 
-async function _inputPassword(title, label) {
+async function _inputPassword(title, label, allowGenerate) {
     return new Promise(resolve => {
-        showInput(title, label, '', resolve, true, () => resolve(null));
+        showInput(title, label, '', resolve, true, () => resolve(null), allowGenerate ? { generate: true } : undefined);
     });
 }
 
@@ -2324,7 +2654,8 @@ async function manageFileKey() {
         '（其他分区不受影响）。建议选用高熵随机文件并另行备份，避免编辑或云同步改动内容。</p>';
     const buttons = [];
     if (!enabled) {
-        buttons.push({ text: '选择文件并启用', cls: 'btn-ok', action: enableFileKey2fa });
+        buttons.push({ text: '生成随机密钥文件…', cls: 'btn-ok', action: flowGenerateKeyFile });
+        buttons.push({ text: '选择文件并启用', cls: 'btn-ok', action: () => enableFileKey2fa() });
     } else {
         buttons.push({ text: '解除当前分区', cls: 'btn-ok', action: disableFileKey2fa });
     }
@@ -2339,8 +2670,26 @@ async function pickFileKey() {
     return { path: pick.paths[0], token: pick.token };
 }
 
-async function enableFileKey2fa() {
-    const fk = await pickFileKey();
+// 3.3.0：生成随机密钥文件（保存对话框令牌 → 后端 OsRng 64 字节 + fsync 原子写入）
+// 生成成功后直接拿到新令牌，立即进入启用二因子的确认流程。
+async function flowGenerateKeyFile() {
+    let pick;
+    try {
+        pick = data_of(await invoke('dialog_pick_key_file_save'));
+    } catch (e) { showError(String(e)); return; }
+    if (!pick || !pick.token || !pick.paths || !pick.paths.length) return;
+    const target = pick.paths[0];
+    let gen;
+    try {
+        gen = data_of(await invoke('generate_key_file', { token: pick.token, path: target }));
+    } catch (e) { showError(String(e)); return; }
+    if (!gen || !gen.path || !gen.token) { showError('密钥文件生成失败'); return; }
+    setStatus('已生成随机密钥文件：' + gen.path + '（请另行备份；丢失后启用二因子的分区无法打开）');
+    await enableFileKey2fa({ path: gen.path, token: gen.token });
+}
+
+async function enableFileKey2fa(preset) {
+    const fk = preset || await pickFileKey();
     if (!fk) return;
     const pwd = await new Promise(resolve => {
         showInput('验证当前分区密码', '输入当前分区密码：', '', resolve, true, () => resolve(null));
@@ -2381,7 +2730,7 @@ async function flowNewDuress() {
         showError('别名只能包含字母、数字、下划线、短横线和空格（1-16 字符）');
         return;
     }
-    const pwd = await _inputPassword('新建胁迫分区（2/3）', '设置胁迫分区密码（至少 12 位）：');
+    const pwd = await _inputPassword('新建胁迫分区（2/3）', '设置胁迫分区密码（至少 12 位）：', true);
     if (!pwd) return;
     if ([...pwd].length < 12) {
         showError('胁迫分区密码长度至少 12 位');
@@ -2700,6 +3049,11 @@ window.addEventListener('DOMContentLoaded', async () => {
                 showStartupModal();
                 return true; // 空密码等同于取消，回到启动弹窗
             }
+            // 3.3.0（V-03）：与 createVault 一致的前置长度校验
+            if ([...pwd].length < 12) {
+                showInlineInputError('密码长度至少 12 位');
+                return false;
+            }
             try {
                 await invoke('create_vault', { path: filePath, password: pwd, keyFilePath: null, token: saveToken });
                 hideStartupModal();
@@ -2717,7 +3071,7 @@ window.addEventListener('DOMContentLoaded', async () => {
             // R1 修复：取消按钮，回到启动弹窗
             _startupProcessing = false;
             showStartupModal();
-        });
+        }, { generate: true });
     };
     $('sd-open-other').onclick = async () => {
         if (_startupProcessing) return;

@@ -205,6 +205,10 @@ const COMMANDS: &[&str] = &[
     "enable_file_key_2fa",
     "disable_file_key_2fa",
     "file_key_status",
+    "dialog_pick_key_file_save",
+    "generate_key_file",
+    "search_contents",
+    "cancel_content_search",
     "mint_media_token",
 ];
 
@@ -231,9 +235,29 @@ fn is_allowed_command(cmd: &str) -> bool {
     COMMANDS.contains(&cmd) || PLUGIN_COMMANDS.contains(&cmd)
 }
 
+/// 3.3.0（V-08）：单条 IPC JSON 最大字节数 —— 文本编辑上限 4 MiB（base64
+/// 膨胀约 5.4 MiB）+ JSON 包装留余量；超过直接丢弃，避免无界解析分配。
+const MAX_IPC_PAYLOAD: usize = 16 * 1024 * 1024;
+/// 3.3.0（V-08）：并发 RPC 工作线程上限 —— 防止被攻陷 WebView 高频 invoke
+/// 创建无界线程耗尽本机资源；超限立即返回“系统繁忙”。
+const MAX_IPC_WORKERS: usize = 32;
+static IPC_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct InflightGuard;
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        IPC_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// wry IPC 回调（UI 线程）入口：解析请求 → 白名单校验 → 窗口动作直接入队 /
 /// 其余在工作线程执行。未知命令立即拒绝。
 pub fn handle_ipc(state: Arc<AppState>, raw: String) {
+    // 3.3.0（V-08）：超大载荷在 JSON 解析前拒绝（无 id 可回执，仅记告警）
+    if raw.len() > MAX_IPC_PAYLOAD {
+        log::warn!("IPC 请求载荷过大（{} 字节），已忽略", raw.len());
+        return;
+    }
     let req: RpcRequest = match serde_json::from_str(&raw) {
         Ok(r) => r,
         Err(e) => {
@@ -262,9 +286,17 @@ pub fn handle_ipc(state: Arc<AppState>, raw: String) {
     }
 
     let args = if args.is_null() { json!({}) } else { args };
+    // 3.3.0（V-08）：并发工作线程有界；先占位再 spawn，失败时归还计数
+    let inflight = IPC_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if inflight >= MAX_IPC_WORKERS {
+        IPC_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        respond(id, Err("系统繁忙，请稍后再试".into()));
+        return;
+    }
     let spawn = std::thread::Builder::new()
         .name("lynvault-rpc".into())
         .spawn(move || {
+            let _guard = InflightGuard;
             let cmd_for_log = cmd.clone();
             let result = match panic::catch_unwind(AssertUnwindSafe(|| {
                 block_on(dispatch(&cmd, args, state))
@@ -281,6 +313,7 @@ pub fn handle_ipc(state: Arc<AppState>, raw: String) {
             respond(id, result);
         });
     if let Err(e) = spawn {
+        IPC_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         log::warn!("IPC 工作线程创建失败: {}", e);
         respond(id, Err("后台任务失败".into()));
     }
@@ -536,6 +569,33 @@ async fn dispatch(cmd: &str, args: Value, state: Arc<AppState>) -> Result<Value,
             }
             let a: A = parse_args(cmd, args)?;
             to_value(crate::commands::search_files(state, a.query, a.limit).await?)
+        }
+        // ── 3.3.0：内容搜索 / 文本检索 ──
+        "search_contents" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                query: String,
+                #[serde(default)]
+                limit: Option<u32>,
+            }
+            let a: A = parse_args(cmd, args)?;
+            to_value(crate::commands::search_contents(state, a.query, a.limit).await?)
+        }
+        "cancel_content_search" => {
+            crate::commands::cancel_content_search().await?;
+            Ok(Value::Null)
+        }
+        // ── 3.3.0：随机密钥文件生成 ──
+        "dialog_pick_key_file_save" => crate::commands::dialog_pick_key_file_save().await,
+        "generate_key_file" => {
+            #[derive(serde::Deserialize)]
+            struct A {
+                #[serde(default)]
+                token: Option<String>,
+                path: String,
+            }
+            let a: A = parse_args(cmd, args)?;
+            crate::commands::generate_key_file(a.token, a.path).await
         }
         // ── 分区 / 威胁模型 ──
         "add_partition" => {

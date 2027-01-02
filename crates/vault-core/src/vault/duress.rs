@@ -40,7 +40,6 @@ use super::consts::*;
 use super::fs_util::load_index_from_file;
 use super::header::{alias_field16, auth_tag_header_prefix, header_size_of, key_wrap_aad};
 use super::Vault;
-use crate::wipe::secure_wipe_vec;
 
 impl Vault {
     /// 当前分区是否已被标记为胁迫分区（需已开柜）。
@@ -163,8 +162,12 @@ impl Vault {
         index.duress = mark;
 
         // 3. 重加密索引追加到文件尾（AAD 域分离 b"index"），更新头部定位
-        let index_json = serde_json::to_vec(&index)?;
+        // 3.3.0（V-13）：明文索引 Zeroizing 持有（任何错误出口自动清零）；
+        // 头部写入失败时回滚内存偏移，避免会话状态与磁盘头部永久分叉。
+        let index_json = Zeroizing::new(serde_json::to_vec(&index)?);
         let enc = encrypt_gcm(&target_keys.enc_key, &index_json, b"index", None)?;
+        let old_offset = self.partitions[pos].index_offset;
+        let old_length = self.partitions[pos].index_length;
         {
             let file = self.file.as_mut().ok_or(VaultError::NotOpen)?;
             let new_offset = file.seek(SeekFrom::End(0))?;
@@ -175,7 +178,11 @@ impl Vault {
             self.partitions[pos].index_length = enc.len() as u64;
         }
         // 4. 审计锚点：条目数未变（只改标志），沿用原计数；头部重写（含定位）
-        self.update_header()?;
+        if let Err(e) = self.update_header() {
+            self.partitions[pos].index_offset = old_offset;
+            self.partitions[pos].index_length = old_length;
+            return Err(e);
+        }
         if let Some(file) = self.file.as_mut() {
             let _ = file.sync_all();
         }
@@ -183,7 +190,6 @@ impl Vault {
         if Some(pos) == self.active_partition {
             self.cached_index = Some(index);
         }
-        secure_wipe_vec(index_json);
         drop(target_keys);
         Ok(())
     }

@@ -212,11 +212,14 @@ pub(crate) fn load_index_from_file(
     file.seek(SeekFrom::Start(offset))?;
     let mut enc = vec![0u8; length as usize];
     file.read_exact(&mut enc)?;
-    let plain = decrypt_gcm(enc_key, &enc, b"index").ok_or(VaultError::DecryptFailed)?;
+    // 3.3.0（V-11）：明文索引在 serde / validate 失败路径也必须清零 ——
+    // Zeroizing 包裹后任何出口自动擦除（含 ? 提前返回）。
+    let plain = zeroize::Zeroizing::new(
+        decrypt_gcm(enc_key, &enc, b"index").ok_or(VaultError::DecryptFailed)?,
+    );
     let index: Index = serde_json::from_slice(&plain)?;
     // 3.0.1（F3/F4/F5 根治）：布局自洽性校验（与打开路径同一防线）
     index.validate(file_len)?;
-    secure_wipe_vec(plain);
     Ok(index)
 }
 
@@ -244,7 +247,8 @@ pub(crate) fn save_index_to_file(
     enc_key: &[u8; 32],
     index: &Index,
 ) -> Result<(u64, u64), VaultError> {
-    let plain = serde_json::to_vec(index)?;
+    // 3.3.0（V-11）：明文索引由 Zeroizing 持有，加密失败等提前返回同样清零
+    let plain = zeroize::Zeroizing::new(serde_json::to_vec(index)?);
     let encrypted = encrypt_gcm(enc_key, &plain, b"index", None)?;
 
     // 步骤 1：新索引写入文件末尾
@@ -255,8 +259,6 @@ pub(crate) fn save_index_to_file(
 
     // 注意：旧索引的擦除推迟到 save_index 完成 update_header 之后，
     // 以保证头部偏移先于旧索引擦除被持久化（C3 修复）。
-
-    secure_wipe_vec(plain);
     Ok((new_offset, encrypted.len() as u64))
 }
 
@@ -514,7 +516,8 @@ pub(crate) fn read_decrypt_file_data_layout(
             let frozen = frozen.unwrap_or(vpath);
             // L-8（审计修复）：分配前按明文总长设容量（plan 已保证不溢出）
             let plaintext_total = plan.plaintext_total();
-            let mut out = Vec::with_capacity(plaintext_total as usize);
+            // 3.3.0（V-12）：中途块读/解密失败时 Zeroizing 自动擦除已拼接明文
+            let mut out = zeroize::Zeroizing::new(Vec::with_capacity(plaintext_total as usize));
             let mut pos = offset;
             for i in 0..plan.chunk_count {
                 let ct_len = plan.ct_len(i);
@@ -530,7 +533,7 @@ pub(crate) fn read_decrypt_file_data_layout(
                     VaultError::Other("分块密文位置溢出（索引可能被篡改）".into())
                 })?;
             }
-            Ok(out)
+            Ok(std::mem::take(&mut *out))
         }
     }
 }

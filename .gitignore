@@ -18,6 +18,7 @@ Thumbs.db
 *.exe
 lynvault-fixed*
 *.deb
+*.rpm
 LynVault-*-linux-amd64
 
 # 本地保险柜与碎片整理临时文件
@@ -36,6 +37,4 @@ LynVault-*-linux-amd64
 # 调试探针 / 临时目录（勿提交）
 .probe/
 
-# ZCode 会话目录（勿提交）
-.zcode/
-.zcodeignore
+.workbuddy

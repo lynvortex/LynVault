@@ -1,8 +1,8 @@
 [package]
 name = "vault-core"
-version = "3.2.1"
+version = "3.3.0"
 edition = "2021"
-license = "MIT"
+license = "Apache-2.0"
 
 [dependencies]
 hex = "0.4"

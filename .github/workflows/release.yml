@@ -1,15 +1,19 @@
 # LynVault 发布构建（3.2.1 新增）
 #
-# 推 `v*` tag 自动构建四份产物并发布到 GitHub Release：
+# 推 `v*` tag 自动构建六份产物 + SHA256SUMS 并发布到 GitHub Release：
 #   - Windows x64 / x86：LynVault-<版本>-win64.exe / -win32.exe
-#   - Linux .deb / .rpm：lyn-vault_<版本>_amd64.deb / lyn-vault-<版本>-1.x86_64.rpm
+#   - Windows 便携包：LynVault-<版本>-win-portable.zip（含双 exe + LICENSE + README）
+#   - Linux .deb / .rpm：LynVault_<版本>_amd64.deb / LynVault-<版本>-1.x86_64.rpm
+#   - Linux 便携包：LynVault_<版本>_linux-amd64.tar.gz（二进制 + LICENSE + README）
+#   - 校验清单：SHA256SUMS（覆盖以上全部产物）
 # 也可在 Actions 页手动触发（workflow_dispatch）：只产出 workflow artifact，
 # 不创建 Release，方便发版前核对。
 #
 # 与 ci.yml 保持一致：工具链钉死 1.96.0（rust-toolchain.toml）、--locked /
 # CARGO_NET_LOCKED、第三方 action 钉具体 commit SHA、permissions 最小授权。
 # Linux 侧的 .deb / .rpm 由仓库根目录 build-deb.sh / build-rpm.sh 组装，
-# 版本号单一来源为 desktop/Cargo.toml。
+# 版本号单一来源为 desktop/Cargo.toml；Release 正文从 updates.md 的
+# `## <版本号>` 章节精确提取（缺失时回退 --generate-notes）。
 
 name: Release
 
@@ -47,15 +51,23 @@ jobs:
           cargo build --release --locked -p LynVault --target i686-pc-windows-msvc
           cp target/release/LynVault.exe "LynVault-${VERSION}-win64.exe"
           cp target/i686-pc-windows-msvc/release/LynVault.exe "LynVault-${VERSION}-win32.exe"
+      - name: Package Windows portable zip
+        shell: pwsh
+        run: |
+          $VERSION = (Select-String -Path desktop/Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $VERSION) { throw "无法解析版本号" }
+          Compress-Archive -Path "LynVault-$VERSION-win64.exe", "LynVault-$VERSION-win32.exe", "LICENSE", "README.md" -DestinationPath "LynVault-$VERSION-win-portable.zip" -Force
       # actions/upload-artifact v4.6.2
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows
-          path: LynVault-*-win*.exe
+          path: |
+            LynVault-*-win*.exe
+            LynVault-*-win-portable.zip
           if-no-files-found: error
 
   linux:
-    name: Linux deb / rpm
+    name: Linux deb / rpm / tar.gz
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -76,12 +88,24 @@ jobs:
           # 用 bash 显式调用：仓库内脚本 git 模式为 100644，不依赖可执行位
           LYNVAULT_BIN=target/release/LynVault bash ./build-deb.sh
           LYNVAULT_BIN=target/release/LynVault bash ./build-rpm.sh
+      - name: Build Linux portable tarball
+        shell: bash
+        run: |
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' desktop/Cargo.toml | head -1)"
+          [ -n "$VERSION" ] || { echo "无法解析版本号" >&2; exit 1; }
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          mkdir -p "$STAGE/LynVault"
+          install -m 755 target/release/LynVault "$STAGE/LynVault/LynVault"
+          install -m 644 LICENSE README.md "$STAGE/LynVault/"
+          tar -czf "LynVault_${VERSION}_linux-amd64.tar.gz" -C "$STAGE" LynVault
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: linux
           path: |
-            lyn-vault_*_amd64.deb
-            lyn-vault-*-1.x86_64.rpm
+            LynVault_*_amd64.deb
+            LynVault-*-1.x86_64.rpm
+            LynVault_*_linux-amd64.tar.gz
           if-no-files-found: error
 
   publish:
@@ -92,10 +116,12 @@ jobs:
       contents: write
       actions: read
     steps:
+      # 需要检出 updates.md 以提取 Release 正文
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Download build artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        # 显式传 --repo：publish job 无 checkout，gh 无法从 .git 推断仓库
+        # 显式传 --repo：gh run download 不依赖 .git，跨 job 拉取本次运行产物
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir dist
       - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -104,17 +130,23 @@ jobs:
         run: |
           mkdir -p dist/assets
           find dist/windows dist/linux -type f \
-            \( -name '*.exe' -o -name '*.deb' -o -name '*.rpm' \) \
+            \( -name '*.exe' -o -name '*.zip' -o -name '*.deb' -o -name '*.rpm' -o -name '*.tar.gz' \) \
             -exec cp {} dist/assets/ \;
+          # 生成校验清单；输出写到 dist 上级避免把 SHA256SUMS 自身算进哈希
+          (cd dist/assets && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > ../SHA256SUMS)
+          mv dist/SHA256SUMS dist/assets/SHA256SUMS
           ls -lh dist/assets
-          # 从 README 的「## <版本> 更新」章节提取版本介绍作为 Release 正文，
-          # 缺失该章节时回退到 --generate-notes
+          # 从 updates.md 精确匹配 `## <版本>` 章节，提取该版本介绍作为 Release 正文；
+          # 章节缺失时回退到 --generate-notes（updates.md 版本标题只写纯版本号）
           VER="${GITHUB_REF_NAME#v}"
           awk -v v="$VER" '
-            $0 == "## " v " 更新" { in_sec = 1; next }
+            $0 == "## " v { in_sec = 1; next }
             in_sec && /^## / { exit }
             in_sec { print }
-          ' README.md > dist/release-notes.md
+          ' updates.md > dist/release-notes.md
+          if [ ! -s dist/release-notes.md ]; then
+            echo "警告：updates.md 中未找到版本 $VER 的章节（## $VER），将回退到自动发布说明" >&2
+          fi
           if gh release view "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist/assets/* \
               --repo "$GITHUB_REPOSITORY" --clobber

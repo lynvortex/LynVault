@@ -228,6 +228,33 @@ impl Index {
         })
     }
 
+    /// 3.3.0（V-14/V-29）：跨 files / folders 命名空间的大小写不敏感兄弟路径冲突检查。
+    /// 用于文件夹新建/改名/移动与文件改名/移动 —— 避免 `/Docs` 与 `/docs` 这类
+    /// 在 Windows 提取时会合并/冲突的并存条目。不克隆整张索引表；`exclude_vpath`
+    /// 用于改名/移动时排除源条目自身（允许仅大小写的改名）。
+    pub fn case_insensitive_collision(
+        files: &HashMap<String, FileMeta>,
+        folders: &HashMap<String, bool>,
+        new_vpath: &str,
+        exclude_vpath: Option<&str>,
+    ) -> bool {
+        let (parent, name) = match new_vpath.rsplit_once('/') {
+            Some(v) => v,
+            None => return false,
+        };
+        let name_lower = name.to_lowercase();
+        let more = |k: &str| -> bool {
+            if Some(k) == exclude_vpath {
+                return false;
+            }
+            let Some((kp, kn)) = k.rsplit_once('/') else {
+                return false;
+            };
+            kp == parent && kn.to_lowercase() == name_lower
+        };
+        files.keys().any(|k| more(k)) || folders.keys().any(|k| more(k))
+    }
+
     /// 3.1.1（审计修复）：补齐目标路径的**完整祖先链** folders 条目。
     ///
     /// 旧实现（`add_file` / `import_file_into_index`）只登记**直接父目录**：
@@ -332,9 +359,9 @@ impl<'a> IndexManager<'a> {
         // 2.8.1：同时检查文件夹命名空间 —— file/folder 同名碰撞会让
         // rename/delete/move 语义含混（两套删除实现对同一 vpath 行为不同）。
         // 3.0.1（#30）：同父目录大小写不敏感查重（Windows 提取同名冲突）
-        if Index::case_insensitive_sibling_exists(&index.files, &vpath) {
+        if Index::case_insensitive_collision(&index.files, &index.folders, &vpath, None) {
             return Err(VaultError::Other(format!(
-                "同目录已存在仅大小写不同的文件名（Windows 提取时会冲突）: {}",
+                "同目录已存在仅大小写不同的文件/文件夹名（Windows 提取时会冲突）: {}",
                 vpath
             )));
         }
@@ -419,6 +446,13 @@ impl<'a> IndexManager<'a> {
                 vpath
             )));
         }
+        // 3.3.0（V-14）：大小写不敏感同名文件/文件夹查重
+        if Index::case_insensitive_collision(&index.files, &index.folders, &vpath, None) {
+            return Err(VaultError::Other(format!(
+                "同目录已存在仅大小写不同的文件/文件夹名（Windows 提取时会冲突）: {}",
+                vpath
+            )));
+        }
         index.folders.insert(vpath.clone(), true);
         self.vault.log_event(&format!("创建文件夹 '{}'", vpath));
         self.vault.save_index(index)?;
@@ -426,7 +460,18 @@ impl<'a> IndexManager<'a> {
     }
 
     pub fn remove_folder(&mut self, vpath: &str) -> Result<(), VaultError> {
+        // 3.3.0（V-28）：不存在时不再静默成功（与文件删除同一错误语义）
+        let vpath = Index::normalize_vpath(vpath)
+            .filter(|p| Index::validate_vpath(p))
+            .ok_or_else(|| VaultError::Other("无效的虚拟路径".into()))?;
+        let vpath = vpath.as_str();
         let mut index = self.vault.load_index()?;
+        if vpath == "/" {
+            return Err(VaultError::Other("拒绝删除根目录".into()));
+        }
+        if !index.folders.contains_key(vpath) {
+            return Err(VaultError::Other("文件夹不存在".into()));
+        }
         // 删除文件夹及其下所有文件和子文件夹
         let prefix = format!("{}/", vpath);
         let files_to_remove: Vec<String> = index
@@ -509,13 +554,17 @@ impl<'a> IndexManager<'a> {
             index.files.insert(old_vpath.to_string(), meta);
             return Err(VaultError::Other(format!("目标路径已存在: {}", new_vpath)));
         }
-        // 3.0.1（#30）：改名后的同父目录大小写不敏感查重（自身除外）
-        let mut others = index.files.clone();
-        others.remove(old_vpath);
-        if Index::case_insensitive_sibling_exists(&others, &new_vpath) {
+        // 3.0.1（#30）+ 3.3.0（V-14/V-29）：改名后的大小写不敏感查重（自身除外，
+        // 且覆盖文件/文件夹两个命名空间；不克隆整表）
+        if Index::case_insensitive_collision(
+            &index.files,
+            &index.folders,
+            &new_vpath,
+            Some(old_vpath),
+        ) {
             index.files.insert(old_vpath.to_string(), meta);
             return Err(VaultError::Other(format!(
-                "同目录已存在仅大小写不同的文件名（Windows 提取时会冲突）: {}",
+                "同目录已存在仅大小写不同的文件/文件夹名（Windows 提取时会冲突）: {}",
                 new_vpath
             )));
         }
@@ -555,6 +604,18 @@ impl<'a> IndexManager<'a> {
         // C5 修复：目标已存在时拒绝覆盖
         if index.folders.contains_key(&new_vpath) || index.files.contains_key(&new_vpath) {
             return Err(VaultError::Other(format!("目标路径已存在: {}", new_vpath)));
+        }
+        // 3.3.0（V-14）：大小写不敏感冲突（自身除外，允许仅大小写的改名）
+        if Index::case_insensitive_collision(
+            &index.files,
+            &index.folders,
+            &new_vpath,
+            Some(old_vpath),
+        ) {
+            return Err(VaultError::Other(format!(
+                "同目录已存在仅大小写不同的文件/文件夹名（Windows 提取时会冲突）: {}",
+                new_vpath
+            )));
         }
 
         // 2.8.2：子树改写收敛到共享纯函数（含子树键冲突检测）
@@ -690,13 +751,13 @@ fn move_file_in_index(
         index.files.insert(old_vpath.to_string(), meta);
         return Err(VaultError::Other(format!("目标路径已存在: {}", new_vpath)));
     }
-    // 3.0.1（#30）：移动后的同父目录大小写不敏感查重（源条目除外）
-    let mut others = index.files.clone();
-    others.remove(old_vpath);
-    if Index::case_insensitive_sibling_exists(&others, &new_vpath) {
+    // 3.0.1（#30）+ 3.3.0（V-14/V-29）：移动后的大小写不敏感查重（源条目除外，
+    // 覆盖文件/文件夹命名空间；不克隆整表）
+    if Index::case_insensitive_collision(&index.files, &index.folders, &new_vpath, Some(old_vpath))
+    {
         index.files.insert(old_vpath.to_string(), meta);
         return Err(VaultError::Other(format!(
-            "同目录已存在仅大小写不同的文件名（Windows 提取时会冲突）: {}",
+            "同目录已存在仅大小写不同的文件/文件夹名（Windows 提取时会冲突）: {}",
             new_vpath
         )));
     }
@@ -744,6 +805,14 @@ fn move_folder_in_index(
     }
     if index.folders.contains_key(&new_vpath) || index.files.contains_key(&new_vpath) {
         return Err(VaultError::Other(format!("目标路径已存在: {}", new_vpath)));
+    }
+    // 3.3.0（V-14）：目标目录内大小写不敏感同名冲突（源自身除外）
+    if Index::case_insensitive_collision(&index.files, &index.folders, &new_vpath, Some(old_vpath))
+    {
+        return Err(VaultError::Other(format!(
+            "目标目录已存在仅大小写不同的文件/文件夹名（Windows 提取时会冲突）: {}",
+            new_vpath
+        )));
     }
 
     // 2.8.2：子树改写收敛到共享纯函数（含子树键冲突检测）

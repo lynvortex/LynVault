@@ -16,9 +16,10 @@ use super::{
     op_duress_scrub, op_duress_set_mark, op_duress_status, op_extract, op_extract_all,
     op_file_key_set, op_file_key_status, op_import_files, op_import_folder, op_list,
     op_list_folders, op_list_partitions, op_lock_info, op_media_preview, op_move, op_new_folder,
-    op_open, op_preview, op_remove_partition, op_rename, op_save_text, op_search, op_settings_load,
-    op_settings_save, op_verify, scan_candidate_dirs, scan_vaults_in, AuditRow, BusyOp, Item,
-    OpKind, OpMsg, OpPayload, PartitionRow, PreviewData, ScannedVault, SharedVault,
+    op_open, op_preview, op_remove_partition, op_rename, op_save_text, op_search,
+    op_search_content, op_settings_load, op_settings_save, op_verify, scan_candidate_dirs,
+    scan_vaults_in, AuditRow, BusyOp, Item, OpKind, OpMsg, OpPayload, PartitionRow, PreviewData,
+    ScannedVault, SharedVault,
 };
 
 // ───────────────── 界面状态 ─────────────────
@@ -88,6 +89,10 @@ enum Modal {
     MoveTo {
         vpaths: Vec<String>,
         dest: String,
+    },
+    /// 3.3.0：开启「导入后擦除源文件」前的强警告确认（携带待保存的持久化目标）
+    ConfirmWipeSource {
+        enable_at: Option<crate::settings::ConfigLocation>,
     },
 }
 
@@ -188,6 +193,15 @@ struct SettingsUi {
     open: bool,
     autolock: u32,
     anti_screenshot: bool,
+    /// 3.3.0（V-02）：载入/上次保存的安全设置基线（判断是否“降低安全等级”）
+    orig_autolock: u32,
+    orig_anti_screenshot: bool,
+    /// 3.3.0（V-02）：降低安全设置时用于校验当前分区密码（用后清零）
+    confirm_pw: String,
+    /// 3.3.0：导入后擦除源文件（默认关闭）
+    wipe: bool,
+    /// 本轮设置已确认过开启擦除警告（从已保存配置载入时视为已确认）
+    wipe_confirmed: bool,
     window_width: u32,
     window_height: u32,
     enabled: bool,
@@ -198,12 +212,24 @@ struct SettingsUi {
     error: Option<String>,
 }
 
+impl Drop for SettingsUi {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.confirm_pw.zeroize();
+    }
+}
+
 impl SettingsUi {
     fn new() -> Self {
         Self {
             open: true,
             autolock: 2,
             anti_screenshot: true,
+            orig_autolock: 2,
+            orig_anti_screenshot: true,
+            confirm_pw: String::new(),
+            wipe: false,
+            wipe_confirmed: false,
             window_width: 1024,
             window_height: 675,
             enabled: false,
@@ -247,6 +273,10 @@ pub struct LynVaultApp {
     cwd: String,
     items: Vec<Item>,
     search_mode: bool,
+    /// 3.3.0：搜索框当前是否搜索文本内容（否则搜文件名）
+    search_content_mode: bool,
+    /// 3.3.0（V-07）：忙时输入被忽略后需在空闲时补搜
+    search_pending: bool,
     search_input: String,
     path_input: String,
     selected: HashSet<String>,
@@ -289,6 +319,8 @@ pub struct LynVaultApp {
     icon_cache: HashMap<String, Option<egui::TextureHandle>>,
     /// 空闲自动锁定前需先保存未保存的文本编辑
     lock_after_save: bool,
+    /// 3.3.0（V-06）：自动锁定前保存失败后的重试时间（60 秒）
+    autolock_retry_at: Option<Instant>,
 }
 
 impl LynVaultApp {
@@ -320,6 +352,8 @@ impl LynVaultApp {
             cwd: "/".to_string(),
             items: Vec::new(),
             search_mode: false,
+            search_content_mode: false,
+            search_pending: false,
             search_input: String::new(),
             path_input: "/".to_string(),
             selected: HashSet::new(),
@@ -345,6 +379,7 @@ impl LynVaultApp {
             pending_drops: VecDeque::new(),
             icon_cache: HashMap::new(),
             lock_after_save: false,
+            autolock_retry_at: None,
         };
         if app.launch_pending.is_some() {
             app.consume_launch_target();
@@ -437,10 +472,25 @@ impl LynVaultApp {
 
     fn refresh(&mut self) {
         if self.search_mode {
-            self.busy = Some(op_search(self.shared.clone(), self.search_input.clone()));
+            // 3.3.0（V-05）：根据当前搜索模式选择内容搜索 / 文件名搜索
+            self.launch_search(self.search_input.clone());
         } else {
             self.busy = Some(op_list(self.shared.clone(), self.cwd.clone()));
         }
+        self.progress = None;
+        self.bytes_progress = None;
+    }
+
+    /// 3.3.0（V-05/V-07）：发起搜索（按当前模式选择命令）并清除 pending 标志
+    fn launch_search(&mut self, q: String) {
+        self.search_mode = true;
+        self.search_pending = false;
+        self.selected.clear();
+        self.busy = Some(if self.search_content_mode {
+            op_search_content(self.shared.clone(), q)
+        } else {
+            op_search(self.shared.clone(), q)
+        });
         self.progress = None;
         self.bytes_progress = None;
     }
@@ -468,6 +518,8 @@ impl LynVaultApp {
         self.selected.clear();
         self.items.clear();
         self.vault_title.clear();
+        self.search_pending = false;
+        self.autolock_retry_at = None;
         self.screen = Screen::Launcher;
         self.status = "保险柜已自动锁定".into();
         self.start_scan();
@@ -490,6 +542,8 @@ impl LynVaultApp {
         let active = ctx.input(|i| !i.raw.events.is_empty());
         if active {
             self.last_active = Instant::now();
+            // 3.3.0（V-06）：用户重新活跃 → 取消失败重试的定时
+            self.autolock_retry_at = None;
         }
     }
 
@@ -500,7 +554,12 @@ impl LynVaultApp {
         if self.autolock_minutes == 0 {
             return;
         }
-        if self.last_active.elapsed() >= Duration::from_secs(self.autolock_minutes * 60) {
+        // 3.3.0（V-06）：保存失败后按 60 秒重试，而不是每帧立即重入
+        let due_by_retry = self.autolock_retry_at.is_some_and(|t| Instant::now() >= t);
+        if due_by_retry
+            || self.last_active.elapsed() >= Duration::from_secs(self.autolock_minutes * 60)
+        {
+            self.autolock_retry_at = None;
             // 3.2.1：与主界面一致 —— 有未保存的文本编辑时先加密保存，再关柜
             let dirty_edit = self.preview.as_ref().and_then(|p| match &p.kind {
                 PreviewKind::Text {
@@ -527,6 +586,8 @@ impl LynVaultApp {
         self.admin = None;
         self.audit = None;
         self.selected.clear();
+        self.autolock_retry_at = None;
+        self.search_pending = false;
         self.busy = Some(op_close(self.shared.clone()));
         self.status = format!("空闲超过 {} 分钟，保险柜已自动关闭", self.autolock_minutes);
         self.screen = Screen::Launcher;
@@ -597,6 +658,11 @@ impl LynVaultApp {
     ) {
         match payload {
             Err(e) => {
+                // 3.3.0（V-04）：用户/锁屏触发的取消不是错误，只更新状态栏
+                if kind == OpKind::ContentSearch && e == "搜索已取消" {
+                    self.status = "内容搜索已取消".into();
+                    return;
+                }
                 if e == "OFFICE_ENCRYPTED" {
                     // 加密 Office 文档：弹出口令输入后重新预览
                     let vpath = self.pending_preview_vpath.take().unwrap_or_default();
@@ -647,8 +713,10 @@ impl LynVaultApp {
                 }
                 if kind == OpKind::SaveText && self.lock_after_save {
                     self.lock_after_save = false;
+                    // 3.3.0（V-06）：60 秒后再尝试保存并关柜，避免立即重入热循环
+                    self.autolock_retry_at = Some(Instant::now() + Duration::from_secs(60));
                     self.status = format!(
-                        "自动锁定前保存编辑失败：{}，已取消关柜以防丢失",
+                        "自动锁定前保存编辑失败：{}，已取消关柜以防丢失（60 秒后重试）",
                         self.status
                     );
                 }
@@ -663,6 +731,7 @@ impl LynVaultApp {
                         self.cwd = "/".to_string();
                         self.path_input = "/".to_string();
                         self.search_mode = false;
+                        self.search_content_mode = false;
                         self.search_input.clear();
                         self.selected.clear();
                         self.preview = None;
@@ -682,6 +751,9 @@ impl LynVaultApp {
                         self.screen = Screen::Launcher;
                         self.vault_title.clear();
                         self.items.clear();
+                        self.search_content_mode = false;
+                        self.search_pending = false;
+                        self.autolock_retry_at = None;
                         self.preview = None;
                         self.admin = None;
                         self.audit = None;
@@ -820,6 +892,11 @@ impl LynVaultApp {
                 if let Some(s) = &mut self.settings {
                     s.autolock = v.autolock_minutes;
                     s.anti_screenshot = v.anti_screenshot;
+                    s.orig_autolock = v.autolock_minutes;
+                    s.orig_anti_screenshot = v.anti_screenshot;
+                    s.confirm_pw.clear();
+                    s.wipe = v.wipe_source_after_import;
+                    s.wipe_confirmed = v.wipe_source_after_import;
                     s.window_width = v.window_width;
                     s.window_height = v.window_height;
                     s.enabled = v.enabled;
@@ -884,9 +961,29 @@ impl LynVaultApp {
                         vpath: h.vpath,
                         is_folder: h.is_dir,
                         size: if h.is_dir { None } else { Some(h.size) },
+                        snippet: None,
                     })
                     .collect();
                 self.status = format!("搜索完成：{} 项", n);
+            }
+            Ok(OpPayload::ContentSearch(hits)) => {
+                let n = hits.len();
+                self.items = hits
+                    .into_iter()
+                    .map(|h| Item {
+                        name: h.name,
+                        vpath: h.vpath,
+                        is_folder: false,
+                        size: Some(h.size),
+                        snippet: Some(format!(
+                            "第 {} 行：…{}【{}】{}",
+                            h.line, h.prefix, h.matched, h.suffix
+                        )),
+                    })
+                    .collect();
+                self.search_mode = true;
+                self.search_pending = false;
+                self.status = format!("内容搜索完成：{} 项（首个命中片段）", n);
             }
             Ok(OpPayload::Preview(data)) => match data {
                 PreviewData::Image { name, rgba, size } => {
@@ -1445,6 +1542,33 @@ impl LynVaultApp {
                     }
                 });
 
+            if is_new {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("生成强密码")
+                        .on_hover_text("生成 24 位随机口令并同步填入确认框")
+                        .clicked()
+                    {
+                        let p = generate_strong_password(24);
+                        self.password2 = p.clone();
+                        self.password = p;
+                    }
+                    if !self.password.is_empty() {
+                        let (label, color) = password_strength(&self.password);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "强度：{}（约 {} 位熵）",
+                                label,
+                                password_entropy_bits(&self.password)
+                            ))
+                            .size(11.0)
+                            .color(color),
+                        );
+                    }
+                });
+            }
+
             if let Some(err) = &self.unlock_error {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(err).size(11.5).color(theme::DANGER));
@@ -1512,6 +1636,20 @@ impl LynVaultApp {
     }
 
     fn show_main(&mut self, ui: &mut egui::Ui) {
+        // 3.3.0（V-07）：忙时被忽略的搜索输入，在空闲后以最新查询补发
+        if self.search_pending && self.idle() {
+            self.search_pending = false;
+            let q = self.search_input.trim().to_string();
+            if q.is_empty() {
+                if self.search_mode {
+                    self.search_mode = false;
+                    self.selected.clear();
+                    self.launch_list();
+                }
+            } else {
+                self.launch_search(q);
+            }
+        }
         // ── 导航带（↑ / 路径 / 刷新 / 搜索）──
         egui::Frame::none()
             .fill(theme::NAV_BG)
@@ -1549,10 +1687,31 @@ impl LynVaultApp {
                     if ui.add_enabled(idle, egui::Button::new("刷新")).clicked() {
                         self.refresh();
                     }
+                    // 3.3.0（V-07）：忙时禁用模式切换，避免覆盖正在执行的后台操作
+                    let toggle_clicked = ui
+                        .add_enabled_ui(self.idle(), |ui| {
+                            ui.selectable_label(self.search_content_mode, "搜内容")
+                                .on_hover_text(
+                                    "按需解密搜索文本文件内容（扩展名白名单，单文件 ≤ 2MB，明文不落盘）",
+                                )
+                        })
+                        .inner
+                        .clicked();
+                    if toggle_clicked {
+                        self.search_content_mode = !self.search_content_mode;
+                        let q = self.search_input.trim().to_string();
+                        if !q.is_empty() {
+                            self.launch_search(q);
+                        }
+                    }
                     let s_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_input)
-                            .desired_width(200.0)
-                            .hint_text("🔍 搜索文件名…"),
+                            .desired_width(170.0)
+                            .hint_text(if self.search_content_mode {
+                                "🔍 搜索文件内容…"
+                            } else {
+                                "🔍 搜索文件名…"
+                            }),
                     );
                     if self.focus_search {
                         s_resp.request_focus();
@@ -1561,35 +1720,49 @@ impl LynVaultApp {
                     // 3.2.1：与主界面一致 —— 输入即搜索、Esc 清空并恢复目录视图
                     if s_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         self.search_input.clear();
-                        self.search_mode = false;
-                        self.selected.clear();
-                        self.launch_list();
-                    } else if self.idle()
-                        && (s_resp.changed()
-                            || (s_resp.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                        self.search_pending = false;
+                        if self.search_mode {
+                            self.search_mode = false;
+                            self.selected.clear();
+                            if self.idle() {
+                                self.launch_list();
+                            } else {
+                                self.search_pending = true;
+                            }
+                        }
+                    } else if s_resp.changed()
+                        || (s_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
+                        // 3.3.0（V-07）：空闲立即搜；忙时记录 pending，待空闲补搜
                         let q = self.search_input.trim().to_string();
                         if q.is_empty() {
                             if self.search_mode {
-                                self.search_mode = false;
                                 self.selected.clear();
-                                self.launch_list();
+                                if self.idle() {
+                                    self.search_pending = false;
+                                    self.search_mode = false;
+                                    self.launch_list();
+                                } else {
+                                    self.search_pending = true;
+                                }
                             }
+                        } else if self.idle() {
+                            self.launch_search(q);
                         } else {
-                            self.search_mode = true;
-                            self.selected.clear();
-                            self.busy = Some(op_search(self.shared.clone(), q));
-                            self.progress = None;
-                            self.bytes_progress = None;
+                            self.search_pending = true;
                         }
                     }
                     if self.search_mode && ui.small_button("✕").on_hover_text("清除搜索").clicked()
                     {
-                        self.search_mode = false;
                         self.search_input.clear();
-                        self.selected.clear();
-                        self.launch_list();
+                        if self.idle() {
+                            self.search_pending = false;
+                            self.search_mode = false;
+                            self.selected.clear();
+                            self.launch_list();
+                        } else {
+                            self.search_pending = true;
+                        }
                     }
                 });
             });
@@ -1920,6 +2093,11 @@ impl LynVaultApp {
                                     size_str.as_deref(),
                                     is_sel,
                                 );
+                                if let Some(snip) = &it.snippet {
+                                    ui.label(
+                                        egui::RichText::new(snip).size(10.5).color(theme::MUTED),
+                                    );
+                                }
                                 if resp.clicked() {
                                     let additive = ui.input(|i| {
                                         i.modifiers.command || i.modifiers.ctrl || i.modifiers.shift
@@ -2109,6 +2287,21 @@ impl LynVaultApp {
                             .desired_width(220.0)
                             .hint_text("至少 12 位"),
                     );
+                    if ui.small_button("生成").on_hover_text("生成 24 位随机强密码").clicked() {
+                        admin.new_alias_pw = generate_strong_password(24);
+                    }
+                    if !admin.new_alias_pw.is_empty() {
+                        let (label, color) = password_strength(&admin.new_alias_pw);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "强度：{}（约 {} 位熵）",
+                                label,
+                                password_entropy_bits(&admin.new_alias_pw)
+                            ))
+                            .size(11.0)
+                            .color(color),
+                        );
+                    }
                     if ui
                         .add_enabled(idle, egui::Button::new("添加分区"))
                         .clicked()
@@ -2169,12 +2362,32 @@ impl LynVaultApp {
                         );
                         ui.end_row();
                         ui.label("新密码");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut admin.new_pw)
-                                .password(true)
-                                .desired_width(280.0)
-                                .hint_text("至少 12 位"),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut admin.new_pw)
+                                    .password(true)
+                                    .desired_width(240.0)
+                                    .hint_text("至少 12 位"),
+                            );
+                            if ui.small_button("生成").clicked() {
+                                admin.new_pw = generate_strong_password(24);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("密码强度");
+                        if admin.new_pw.is_empty() {
+                            ui.weak("—");
+                        } else {
+                            let (label, color) = password_strength(&admin.new_pw);
+                            ui.colored_label(
+                                color,
+                                format!(
+                                    "{}（约 {} 位熵）",
+                                    label,
+                                    password_entropy_bits(&admin.new_pw)
+                                ),
+                            );
+                        }
                         ui.end_row();
                         ui.label("确认新密码");
                         ui.add(
@@ -2286,6 +2499,34 @@ impl LynVaultApp {
                     }
                     if admin.fk_file.is_some() && ui.small_button("清除").clicked() {
                         admin.fk_file = None;
+                    }
+                    if ui
+                        .small_button("生成随机密钥…")
+                        .on_hover_text("生成 64 字节随机密钥文件（请另行备份；丢失后启用二因子的分区无法打开）")
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_title("保存随机文件密钥（二次密钥）")
+                            .add_filter("密钥文件", &["key"])
+                            .set_file_name("lynvault-key.key")
+                            .save_file()
+                        {
+                            let path = p.to_string_lossy().into_owned();
+                            match crate::commands::write_key_file(&path) {
+                                Ok(()) => {
+                                    admin.error = None;
+                                    admin.notice = Some(format!(
+                                        "已生成随机密钥文件（请妥善备份）：{}",
+                                        path
+                                    ));
+                                    admin.fk_file = Some(path);
+                                }
+                                Err(e) => {
+                                    admin.error = Some(e);
+                                    admin.notice = None;
+                                }
+                            }
+                        }
                     }
                 });
                 ui.horizontal(|ui| {
@@ -3099,6 +3340,67 @@ impl LynVaultApp {
                     reopen = Some(modal);
                 }
             }
+            Modal::ConfirmWipeSource { enable_at } => {
+                let ea = *enable_at;
+                let mut open = true;
+                let mut close = false;
+                let mut confirm = false;
+                egui::Window::new("开启导入后擦除源文件")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ctx, |ui| {
+                        ui.colored_label(
+                            theme::DANGER,
+                            "开启后，每次导入成功都会对源文件执行 DoD 7-pass 覆写并删除，源文件将无法恢复！",
+                        );
+                        ui.label("仅擦除成功导入的普通文件；失败或跳过的项目不会被擦除。");
+                        ui.add_space(4.0);
+                        ui.weak("局限：SSD / 写时复制文件系统（ZFS、Btrfs、APFS）/ 网络盘上覆写无法保证抹除物理块；擦除会增加磁盘 I/O。");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(egui::RichText::new("我已理解，开启").color(theme::DANGER))
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("取消").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                if close {
+                    open = false;
+                    if let Some(st) = self.settings.as_mut() {
+                        st.wipe = false;
+                        st.wipe_confirmed = true;
+                    }
+                }
+                if confirm {
+                    if let Some(st) = self.settings.as_mut() {
+                        st.wipe = true;
+                        st.wipe_confirmed = true;
+                    }
+                    if let Some(st) = self.settings.as_ref() {
+                        self.busy = Some(op_settings_save(
+                            self.shared.clone(),
+                            st.autolock,
+                            st.anti_screenshot,
+                            st.window_width,
+                            st.window_height,
+                            st.wipe,
+                            st.confirm_pw.clone(),
+                            ea,
+                        ));
+                        self.progress = None;
+                        self.bytes_progress = None;
+                    }
+                } else if open {
+                    reopen = Some(modal);
+                }
+            }
         }
         self.modal = reopen;
     }
@@ -3168,6 +3470,34 @@ impl LynVaultApp {
                 ui.weak("开启后本窗口不会出现在截屏 / 录屏 / 远程共享画面中；无法阻止物理拍摄。");
 
                 ui.separator();
+                ui.heading("导入后擦除源文件");
+                if ui
+                    .checkbox(
+                        &mut s.wipe,
+                        "导入成功后对源文件执行 DoD 7-pass 安全擦除（默认关闭）",
+                    )
+                    .changed()
+                {
+                    s.wipe_confirmed = !s.wipe;
+                }
+                ui.weak("仅擦除成功导入的普通文件；SSD / 写时复制文件系统 / 网络盘上无法保证物理擦除；擦除失败只告警，不影响已导入数据。");
+
+                // 3.3.0（V-02）：降低安全等级（关防截屏 / 禁用自动锁）需当前分区口令
+                let would_lower = (s.orig_anti_screenshot && !s.anti_screenshot)
+                    || (s.orig_autolock > 0 && s.autolock == 0);
+                if would_lower {
+                    ui.separator();
+                    ui.heading("口令确认");
+                    ui.label("降低安全设置需要验证当前分区密码（保险柜打开时生效）");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.confirm_pw)
+                            .password(true)
+                            .desired_width(260.0)
+                            .hint_text("当前分区密码"),
+                    );
+                }
+
+                ui.separator();
                 ui.heading("配置持久化");
                 match &s.location {
                     Some(loc) if s.enabled => {
@@ -3185,15 +3515,22 @@ impl LynVaultApp {
                     if theme::primary_button(ui, "保存设置", idle).clicked() {
                         s.notice = None;
                         s.error = None;
-                        self.busy = Some(op_settings_save(
-                            s.autolock,
-                            s.anti_screenshot,
-                            s.window_width,
-                            s.window_height,
-                            None,
-                        ));
-                        self.progress = None;
-                        self.bytes_progress = None;
+                        if s.wipe && !s.wipe_confirmed {
+                            self.modal = Some(Modal::ConfirmWipeSource { enable_at: None });
+                        } else {
+                            self.busy = Some(op_settings_save(
+                                self.shared.clone(),
+                                s.autolock,
+                                s.anti_screenshot,
+                                s.window_width,
+                                s.window_height,
+                                s.wipe,
+                                s.confirm_pw.clone(),
+                                None,
+                            ));
+                            self.progress = None;
+                            self.bytes_progress = None;
+                        }
                     }
                     if ui
                         .add_enabled(idle, egui::Button::new("启用为便携模式"))
@@ -3202,15 +3539,24 @@ impl LynVaultApp {
                     {
                         s.notice = None;
                         s.error = None;
-                        self.busy = Some(op_settings_save(
-                            s.autolock,
-                            s.anti_screenshot,
-                            s.window_width,
-                            s.window_height,
-                            Some(crate::settings::ConfigLocation::Portable),
-                        ));
-                        self.progress = None;
-                        self.bytes_progress = None;
+                        if s.wipe && !s.wipe_confirmed {
+                            self.modal = Some(Modal::ConfirmWipeSource {
+                                enable_at: Some(crate::settings::ConfigLocation::Portable),
+                            });
+                        } else {
+                            self.busy = Some(op_settings_save(
+                                self.shared.clone(),
+                                s.autolock,
+                                s.anti_screenshot,
+                                s.window_width,
+                                s.window_height,
+                                s.wipe,
+                                s.confirm_pw.clone(),
+                                Some(crate::settings::ConfigLocation::Portable),
+                            ));
+                            self.progress = None;
+                            self.bytes_progress = None;
+                        }
                     }
                     if ui
                         .add_enabled(idle, egui::Button::new("启用为固定安装"))
@@ -3219,15 +3565,24 @@ impl LynVaultApp {
                     {
                         s.notice = None;
                         s.error = None;
-                        self.busy = Some(op_settings_save(
-                            s.autolock,
-                            s.anti_screenshot,
-                            s.window_width,
-                            s.window_height,
-                            Some(crate::settings::ConfigLocation::AppData),
-                        ));
-                        self.progress = None;
-                        self.bytes_progress = None;
+                        if s.wipe && !s.wipe_confirmed {
+                            self.modal = Some(Modal::ConfirmWipeSource {
+                                enable_at: Some(crate::settings::ConfigLocation::AppData),
+                            });
+                        } else {
+                            self.busy = Some(op_settings_save(
+                                self.shared.clone(),
+                                s.autolock,
+                                s.anti_screenshot,
+                                s.window_width,
+                                s.window_height,
+                                s.wipe,
+                                s.confirm_pw.clone(),
+                                Some(crate::settings::ConfigLocation::AppData),
+                            ));
+                            self.progress = None;
+                            self.bytes_progress = None;
+                        }
                     }
                 });
 
@@ -3246,10 +3601,12 @@ impl LynVaultApp {
             return;
         }
         let typing = ctx.memory(|m| m.focused().is_some());
-        let (f5, ctrl_f, del, enter, back) = ctx.input(|i| {
+        let (f5, ctrl_f, ctrl_a, f2, del, enter, back) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::F5),
                 i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.modifiers.command && i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::Delete),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::Backspace),
@@ -3271,6 +3628,23 @@ impl LynVaultApp {
             || self.settings.is_some()
         {
             return;
+        }
+        if ctrl_a && !self.items.is_empty() {
+            self.selected.clear();
+            for it in &self.items {
+                self.selected.insert(it.vpath.clone());
+            }
+        }
+        if f2 && self.selected.len() == 1 && self.idle() {
+            if let Some(vpath) = self.selected.iter().next().cloned() {
+                if let Some(item) = self.items.iter().find(|i| i.vpath == vpath) {
+                    self.modal = Some(Modal::Rename {
+                        vpath,
+                        name: item.name.clone(),
+                        is_folder: item.is_folder,
+                    });
+                }
+            }
         }
         if del && !self.selected.is_empty() && self.idle() {
             self.modal = Some(Modal::ConfirmDelete(
@@ -3452,7 +3826,10 @@ impl eframe::App for LynVaultApp {
         // 关闭请求拦截（eframe 0.29 无 App::on_close_event）：窗口关闭时保险柜
         // 仍打开 → 先走正常 close（审计补落盘 + 密钥清零）再放行退出，
         // 避免 Vault::Drop 只清密钥不落盘丢失审计
-        if !self.close_confirmed && ctx.input(|i| i.viewport().close_requested()) {
+        if !self.close_confirmed
+            && (ctx.input(|i| i.viewport().close_requested())
+                || crate::platform::take_exit_request())
+        {
             let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(v) = guard.as_mut() {
                 v.close();
@@ -3525,4 +3902,87 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ───────────────── 3.3.0：口令生成器与强度估算（egui 侧与主界面同口径）─────────────────
+
+/// 生成指定长度的强随机口令（大小写字母 + 数字 + 符号，各字符集至少 1 个，
+/// Fisher-Yates 洗牌；避开易混淆字符 0/O/1/l/I）。
+fn generate_strong_password(len: usize) -> String {
+    use rand::RngCore;
+    const LOWER: &[u8] = b"abcdefghijkmnpqrstuvwxyz";
+    const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const DIGIT: &[u8] = b"23456789";
+    const SYMBOL: &[u8] = b"!@#$%^&*-_=+?";
+    let len = len.max(12);
+    let mut rng = rand::rngs::OsRng;
+    // 3.3.0（V-31）：统一无偏随机助手（拒绝采样），字符选择、集合选择与洗牌
+    // 全部复用，避免 Fisher-Yates 的取模偏差。
+    fn rand_below(rng: &mut rand::rngs::OsRng, bound: u32) -> u32 {
+        let zone = u32::MAX - (u32::MAX % bound);
+        loop {
+            let v = rng.next_u32();
+            if v < zone {
+                return v % bound;
+            }
+        }
+    }
+    fn pick(rng: &mut rand::rngs::OsRng, set: &[u8]) -> u8 {
+        set[rand_below(rng, set.len() as u32) as usize]
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    out.push(pick(&mut rng, LOWER));
+    out.push(pick(&mut rng, UPPER));
+    out.push(pick(&mut rng, DIGIT));
+    out.push(pick(&mut rng, SYMBOL));
+    let all = [LOWER, UPPER, DIGIT, SYMBOL];
+    while out.len() < len {
+        let set = all[rand_below(&mut rng, all.len() as u32) as usize];
+        out.push(pick(&mut rng, set));
+    }
+    for i in (1..out.len()).rev() {
+        let j = rand_below(&mut rng, (i + 1) as u32) as usize;
+        out.swap(i, j);
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// 按字符集池大小估算口令熵（比特）：长度 × log2(池大小)。
+fn password_entropy_bits(pw: &str) -> u32 {
+    if pw.is_empty() {
+        return 0;
+    }
+    let mut pool = 0usize;
+    if pw.chars().any(|c| c.is_ascii_lowercase()) {
+        pool += 26;
+    }
+    if pw.chars().any(|c| c.is_ascii_uppercase()) {
+        pool += 26;
+    }
+    if pw.chars().any(|c| c.is_ascii_digit()) {
+        pool += 10;
+    }
+    if pw
+        .chars()
+        .any(|c| !c.is_ascii_alphanumeric() && !c.is_control())
+    {
+        pool += 33;
+    }
+    if pool == 0 {
+        return 0;
+    }
+    let len = pw.chars().count() as f64;
+    (len * (pool as f64).log2()).round() as u32
+}
+
+/// 强度分档：<60 位弱；60-80 位中；≥80 位强。
+fn password_strength(pw: &str) -> (&'static str, egui::Color32) {
+    let bits = password_entropy_bits(pw);
+    if bits < 60 {
+        ("弱", theme::DANGER)
+    } else if bits < 80 {
+        ("中", theme::WARNING)
+    } else {
+        ("强", theme::SUCCESS)
+    }
 }

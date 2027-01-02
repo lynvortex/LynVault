@@ -20,9 +20,25 @@ use super::SharedVault;
 
 static PORT: AtomicU16 = AtomicU16::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
+/// 3.3.0（V-22）：代理连接并发上限（防本机大量连接耗尽线程）
+const MAX_PROXY_CONNS: usize = 16;
+static PROXY_CONNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 3.3.0（V-23）：启动/停止串行化锁（避免并发 ensure_started/stop 泄漏监听器）
+static PROXY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct ProxyConnGuard;
+impl Drop for ProxyConnGuard {
+    fn drop(&mut self) {
+        PROXY_CONNS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// 确保本地代理已启动，返回回环端口（幂等）。
 pub fn ensure_started(shared: SharedVault) -> Result<u16, String> {
+    let _guard = match PROXY_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
     let existing = PORT.load(Ordering::SeqCst);
     if existing != 0 && !STOP.load(Ordering::SeqCst) {
         return Ok(existing);
@@ -33,9 +49,10 @@ pub fn ensure_started(shared: SharedVault) -> Result<u16, String> {
         .local_addr()
         .map_err(|e| format!("读取本地媒体流端口失败：{}", e))?
         .port();
+    // 3.3.0（V-23）：先成功 spawn 再发布 STOP/PORT —— 失败时不改动状态，
+    // 避免留下“端口已发布但无监听线程”的死状态。
     STOP.store(false, Ordering::SeqCst);
-    PORT.store(port, Ordering::SeqCst);
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("gui-media-proxy".into())
         .spawn(move || {
             for stream in listener.incoming() {
@@ -45,16 +62,38 @@ pub fn ensure_started(shared: SharedVault) -> Result<u16, String> {
                 let Ok(stream) = stream else {
                     continue;
                 };
+                // 3.3.0（V-22）：并发连接有界，超限直接丢弃
+                if PROXY_CONNS.fetch_add(1, Ordering::SeqCst) >= MAX_PROXY_CONNS {
+                    PROXY_CONNS.fetch_sub(1, Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
                 let shared = shared.clone();
-                std::thread::spawn(move || serve(stream, shared));
+                let spawn_res = std::thread::Builder::new()
+                    .name("gui-media-conn".into())
+                    .spawn(move || {
+                        let _conn_guard = ProxyConnGuard;
+                        serve(stream, shared);
+                    });
+                if spawn_res.is_err() {
+                    PROXY_CONNS.fetch_sub(1, Ordering::SeqCst);
+                }
             }
         })
-        .map_err(|e| format!("启动本地媒体流线程失败：{}", e))?;
+    {
+        STOP.store(true, Ordering::SeqCst);
+        return Err(format!("启动本地媒体流线程失败：{}", e));
+    }
+    PORT.store(port, Ordering::SeqCst);
     Ok(port)
 }
 
 /// 停止本地代理并向 accept 发送自连接唤醒，立即释放端口。
 pub fn stop() {
+    let _guard = match PROXY_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
     STOP.store(true, Ordering::SeqCst);
     let port = PORT.swap(0, Ordering::SeqCst);
     if port != 0 {

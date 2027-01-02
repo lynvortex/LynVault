@@ -15,6 +15,28 @@ use super::fs_util::*;
 
 use super::Vault;
 
+/// 3.3.0：批量导入结果（带成功来源路径清单，供「导入后擦除源文件」仅擦成功项）。
+#[derive(Debug, Clone, Default)]
+pub struct ImportFilesReport {
+    pub ok: usize,
+    pub fail: usize,
+    pub errors: Vec<String>,
+    /// 成功导入的源文件路径（与传入顺序一致；仅普通文件且已落盘索引）
+    pub imported: Vec<String>,
+}
+
+/// 3.3.0：文件夹导入结果（带成功文件清单）。
+#[derive(Debug, Clone, Default)]
+pub struct ImportFolderReport {
+    pub ok: usize,
+    pub fail: usize,
+    /// 跳过的符号链接 / 特殊条目数
+    pub skipped: usize,
+    pub errors: Vec<String>,
+    /// 成功导入的源文件路径
+    pub imported_files: Vec<String>,
+}
+
 impl Vault {
     // ═══════════════ 文件导入 ═══════════════
 
@@ -42,6 +64,19 @@ impl Vault {
         file_progress: Option<&dyn Fn(usize, usize)>,
         chunk_progress: Option<&dyn Fn(u64, u64)>,
     ) -> Result<(usize, usize, Vec<String>), VaultError> {
+        let r =
+            self.import_files_batch_report(src_paths, dest_base, file_progress, chunk_progress)?;
+        Ok((r.ok, r.fail, r.errors))
+    }
+
+    /// 3.3.0：批量导入并返回完整报告（含成功导入的源路径清单）。
+    pub fn import_files_batch_report(
+        &mut self,
+        src_paths: &[String],
+        dest_base: &str,
+        file_progress: Option<&dyn Fn(usize, usize)>,
+        chunk_progress: Option<&dyn Fn(u64, u64)>,
+    ) -> Result<ImportFilesReport, VaultError> {
         if src_paths.len() > MAX_IMPORT_ENTRIES {
             return Err(VaultError::Other(format!(
                 "单次导入条目数超过安全上限（{}）",
@@ -53,6 +88,7 @@ impl Vault {
         let mut ok = 0usize;
         let mut fail = 0usize;
         let mut errors: Vec<String> = Vec::new();
+        let mut imported: Vec<String> = Vec::new();
         // 3.0.1（#50 修复）：file_progress 移入循环逐文件上报（旧实现在循环后
         // 一次调用，进度 0% → 100% 跳变）
         let mut done = 0usize;
@@ -65,7 +101,10 @@ impl Vault {
                 .to_string();
             let vpath = format!("{}/{}", base_clean, name);
             match self.import_file_into_index(&mut index, src, &vpath, false, chunk_progress) {
-                Ok(()) => ok += 1,
+                Ok(()) => {
+                    ok += 1;
+                    imported.push(p.clone());
+                }
                 Err(e) => {
                     fail += 1;
                     errors.push(format!("{}: {}", name, e));
@@ -88,7 +127,12 @@ impl Vault {
             // sync_all 作用于同一句柄，会连带刷出全部已写密文，崩溃安全不变
             self.save_index(index)?;
         }
-        Ok((ok, fail, errors))
+        Ok(ImportFilesReport {
+            ok,
+            fail,
+            errors,
+            imported,
+        })
     }
 
     /// 2.4.1 新增（从 import_file 抽取）：把一个文件加密追加到保险柜并更新**内存中的**索引。
@@ -431,6 +475,17 @@ impl Vault {
         base: &str,
         file_progress: Option<&dyn Fn(usize, usize)>,
     ) -> Result<(usize, usize, usize), VaultError> {
+        let r = self.import_folder_report(src, base, file_progress)?;
+        Ok((r.ok, r.fail, r.skipped))
+    }
+
+    /// 3.3.0：文件夹导入并返回完整报告（含成功导入的源文件清单）。
+    pub fn import_folder_report(
+        &mut self,
+        src: &Path,
+        base: &str,
+        file_progress: Option<&dyn Fn(usize, usize)>,
+    ) -> Result<ImportFolderReport, VaultError> {
         let source_meta = fs::symlink_metadata(src)?;
         if source_meta.file_type().is_symlink() || !source_meta.is_dir() {
             return Err(VaultError::Other("导入源必须是非链接目录".into()));
@@ -483,12 +538,19 @@ impl Vault {
                 base_name, skipped_symlinks, skipped_special
             ));
             self.save_index(index)?;
-            return Ok((0, 0, skipped_symlinks + skipped_special));
+            return Ok(ImportFolderReport {
+                ok: 0,
+                fail: 0,
+                skipped: skipped_symlinks + skipped_special,
+                errors: Vec::new(),
+                imported_files: Vec::new(),
+            });
         }
 
         let mut ok = 0usize;
         let mut fail = 0usize;
         let mut errors: Vec<String> = Vec::new();
+        let mut imported_files: Vec<String> = Vec::new();
         // 3.0.0（L-6）：目录条目先登记（含空子目录；已有同名文件则命名空间碰撞拒绝）
         for (_src_path, dest_vpath, is_dir) in collected.iter() {
             if *is_dir {
@@ -508,7 +570,10 @@ impl Vault {
                 continue; // 目录条目已在上方登记
             }
             match self.import_file_into_index(&mut index, &src_path, &dest_vpath, false, None) {
-                Ok(()) => ok += 1,
+                Ok(()) => {
+                    ok += 1;
+                    imported_files.push(src_path.to_string_lossy().into_owned());
+                }
                 Err(e) => {
                     fail += 1;
                     errors.push(format!(
@@ -539,7 +604,13 @@ impl Vault {
             }
             self.save_index(index)?;
         }
-        Ok((ok, fail, skipped_symlinks + skipped_special))
+        Ok(ImportFolderReport {
+            ok,
+            fail,
+            skipped: skipped_symlinks + skipped_special,
+            errors,
+            imported_files,
+        })
     }
 
     /// 2.4.1 新增：递归收集待导入文件（原 walk_import 的遍历部分，去掉了 self 依赖）。

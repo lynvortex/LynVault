@@ -186,72 +186,11 @@ fn load_or_create_si_config() -> SiConfig {
 /// 3.0.1（F21 修复）：si.json 安全写入 —— 旧实现 `std::fs::write`
 ///（= File::create + write_all）**跟随符号链接**且以默认权限创建：首次运行前
 /// 在候选路径预置链接，配置 JSON 会写进链接目标（任意文件覆写/创建）。
-/// 与 settings.rs 的 save_at / main.rs 日志同一威胁模型同一套检查：
-/// 随机临时名 create_new + 不跟随重解析点 + 句柄级「非重解析点 + 硬链接数
-/// 为 1」校验，rename 原子替换。
 /// 3.2.0：入参从 JSON 字符串改为 LYCFG 容器字节（编码在调用方完成）。
+/// 3.3.0（V-32）：收敛到共享 `secure_fs::write_atomic`（临时文件随机名 +
+/// create_new + 不跟随链接/重解析点 + 句柄级硬链接校验 + fsync + rename）。
 fn write_si_config(path: &Path, blob: &[u8]) -> std::io::Result<()> {
-    use rand::RngCore;
-    use std::io::Write;
-    let mut suffix = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut suffix);
-    let name = format!(
-        "si.json.tmp.{}",
-        suffix
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()
-    );
-    let tmp = path.with_file_name(name);
-    let f = {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        #[cfg(not(windows))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-            opts.mode(0o600);
-        }
-        opts.open(&tmp)?
-    };
-    #[cfg(windows)]
-    {
-        // 句柄级确认（create_new 新文件本应满足；失败 = 竞态，放弃）
-        use std::os::windows::fs::MetadataExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok =
-            unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle() as isize), &mut info) }
-                .map(|_| info.nNumberOfLinks == 1)
-                .unwrap_or(false);
-        let attrs = f.metadata().map(|m| m.file_attributes()).unwrap_or(0xFFFF);
-        if !ok || attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            drop(f);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "单实例配置临时文件校验失败（疑似链接注入）",
-            ));
-        }
-    }
-    {
-        let mut f = f;
-        f.write_all(blob)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::secure_fs::write_atomic(path, blob)
 }
 
 fn si_config() -> SiConfig {
@@ -570,8 +509,10 @@ fn handle_connection(stream: TcpStream, expected_token: &str, active: Arc<Atomic
 /// Windows 下 `SetForegroundWindow` 对非前台进程有限制：先短暂置顶再聚焦后
 /// 取消，避免只闪任务栏图标。
 pub fn focus_existing_window() {
-    // 3.2.0：不再持有 AppHandle —— 向自写事件队列投递聚焦请求，
-    // 由 UI 线程执行 show / unminimize / 短暂置顶 / set_focus（语义与原版一致）。
+    // 3.3.0（V-24）：先走平台 HWND 聚焦（WebView 与 egui 备用界面均登记了
+    // 主窗口句柄）；egui 模式没有 tao 事件循环代理，仅靠 bridge::focus_window
+    // 会静默失败。再向 WebView 事件队列投递一次聚焦请求保持原有最小化恢复语义。
+    crate::platform::focus_main_window();
     crate::bridge::focus_window();
 }
 

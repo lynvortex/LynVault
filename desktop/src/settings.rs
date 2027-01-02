@@ -37,6 +37,10 @@ pub struct Settings {
     /// 防截屏（SetWindowDisplayAffinity）开关，默认开启
     #[serde(default = "default_true")]
     pub anti_screenshot: bool,
+    /// 3.3.0：导入成功并落盘后，对成功导入的源文件做 DoD 7-pass 安全擦除。
+    /// 默认关闭；与其它设置一样受 LYCFG（DPAPI / HMAC）防篡改保护。
+    #[serde(default)]
+    pub wipe_source_after_import: bool,
 }
 
 fn default_theme() -> String {
@@ -78,6 +82,7 @@ impl Default for Settings {
             window_width: default_width(),
             window_height: default_height(),
             anti_screenshot: default_true(),
+            wipe_source_after_import: false,
         }
     }
 }
@@ -225,70 +230,6 @@ pub fn save_to(location: ConfigLocation, settings: &Settings) -> Result<PathBuf,
     Ok(path)
 }
 
-/// 3.0.0（L-9）：临时文件加固打开 —— 不跟随符号链接 + 句柄级校验
-/// 「非重解析点 + 硬链接数为 1」，校验失败放弃写入（防链接注入受害者文件）。
-/// 3.0.1（#15）：独占创建（create_new）+ 加固打开 —— 随机临时名下创建即
-/// 唯一，不截断既有内容；「不跟随符号链接 + 非重解析点 + 硬链接数为 1」
-/// 校验与 open_tmp_secure 相同。
-#[cfg(windows)]
-fn open_tmp_secure_new(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(tmp)?;
-    // 句柄级确认（与 main.rs 日志写入同一套检查）
-    {
-        use std::os::windows::fs::MetadataExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        let ok =
-            unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle() as isize), &mut info) }
-                .map(|_| info.nNumberOfLinks == 1)
-                .unwrap_or(false);
-        let attrs = f.metadata().map(|m| m.file_attributes()).unwrap_or(0xFFFF);
-        if !ok || attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "配置临时文件校验失败（疑似符号链接/硬链接注入）",
-            ));
-        }
-    }
-    Ok(f)
-}
-
-#[cfg(not(windows))]
-fn open_tmp_secure_new(tmp: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    // O_NOFOLLOW：拒绝指向已有符号链接的目标；create_new 独占创建
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(tmp)?;
-    // 3.0.1（F23 修复）：与 Windows 分支对称 —— O_NOFOLLOW 挡符号链接但
-    // 挡不住在固定可预测名（settings.json.tmp）上预置的**硬链接**；
-    // 句柄级校验硬链接数为 1
-    {
-        use std::os::unix::fs::MetadataExt;
-        if f.metadata()?.nlink() != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "配置临时文件校验失败（疑似硬链接注入）",
-            ));
-        }
-    }
-    Ok(f)
-}
-
 /// 把配置写到指定路径（save_settings 更新现有配置时使用）。
 /// 2.8.2：原子写入（临时文件 + rename）—— 旧实现 fs::write 非原子且无 fsync，
 /// 写入中途掉电/被杀会留下截断的 settings.json，load_active 解析失败静默回
@@ -309,45 +250,16 @@ pub fn save_at(path: &std::path::Path, settings: &Settings) -> Result<(), String
 
 /// 3.2.0：容器字节落盘（从 save_at 抽出 —— 旧明文迁移复用同一套
 /// 加固临时文件 + 原子 rename 机制）。
+/// 3.3.0（V-32）：临时文件加固写入统一收敛到 `crate::secure_fs::write_atomic`
+/// （随机临时名 + create_new + 不跟随链接/重解析点 + 句柄级硬链接校验 +
+/// fsync + 原子 rename + 失败清理）。
 fn save_blob_at(path: &std::path::Path, blob: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let tmp = {
-        use rand::RngCore;
-        let mut suffix = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut suffix);
-        let hex: String = suffix.iter().map(|b| format!("{:02x}", b)).collect();
-        path.with_extension(format!("json.tmp.{}", hex))
-    };
-    let write_result = (|| -> Result<(), String> {
-        // 3.0.0（L-9 审计修复）：临时文件改为「不跟随符号链接」打开 + 句柄级校验
-        // 「非重解析点 + 硬链接数为 1」—— 与日志文件（main.rs M5）同一威胁模型：
-        // 预置符号链接/硬链接把配置写入（或 rename 覆盖）指向受害者文件。
-        // 3.0.1（#15）：create_new（随机名碰撞概率可忽略；残留/竞态直接失败重试
-        // 由调用方感知，绝不截断他人内容）
-        let mut f = open_tmp_secure_new(&tmp).map_err(|e| {
-            format!(
-                "配置目录不可写（{}）。便携模式请把程序放到可写位置，或改用用户目录",
-                e
-            )
-        })?;
-        f.write_all(blob)
-            .map_err(|e| format!("配置写入失败: {}", e))?;
-        f.sync_all().map_err(|e| format!("配置落盘失败: {}", e))?;
-        drop(f);
-        // Windows 上 std::fs::rename 使用 MOVEFILE_REPLACE_EXISTING，可覆盖已存在目标
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!(
-                "配置写入失败（{}）。便携模式请把程序放到可写位置，或改用用户目录",
-                e
-            )
-        })
-    })();
-    // 收口：任何失败路径清理临时文件（成功时 rename 已移走）
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    write_result
+    crate::secure_fs::write_atomic(path, blob).map_err(|e| {
+        format!(
+            "配置写入失败（{}）。便携模式请把程序放到可写位置，或改用用户目录",
+            e
+        )
+    })
 }
 
 /// 删除当前生效的配置文件（关闭持久化）。返回被删除的路径。
@@ -409,8 +321,10 @@ mod tests {
             window_width: 10.0,
             window_height: 99999.0,
             anti_screenshot: false,
+            wipe_source_after_import: true,
         }
         .sanitized();
+        assert!(s.wipe_source_after_import);
         assert_eq!(s.theme, "vivid");
         assert_eq!(s.autolock_minutes, 240);
         assert_eq!(s.window_width, 480.0);
@@ -419,6 +333,14 @@ mod tests {
         let s2 = Settings::default().sanitized();
         assert_eq!(s2.autolock_minutes, 2);
         assert!(s2.anti_screenshot);
+        assert!(!s2.wipe_source_after_import, "源文件擦除必须默认关闭");
+    }
+
+    #[test]
+    fn legacy_json_without_wipe_field_defaults_off() {
+        let raw = r#"{"theme":"vivid","autolock_minutes":2,"window_width":1024,"window_height":675,"anti_screenshot":true}"#;
+        let s: Settings = serde_json::from_str(raw).unwrap();
+        assert!(!s.wipe_source_after_import);
     }
 
     #[test]

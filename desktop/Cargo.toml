@@ -1,9 +1,9 @@
 [package]
 name = "LynVault"
-version = "3.2.1"
+version = "3.3.0"
 edition = "2021"
 # cargo-deny licenses 门禁要求 manifest 显式声明（与仓库根 LICENSE 一致）
-license = "MIT"
+license = "Apache-2.0"
 description = "LynVault - anti-forensic encrypted vault"
 
 # 3.2.0：Tauri 2 移除，改为 wry + tao 自封薄壳（desktop/）。
@@ -78,6 +78,9 @@ windows = { version = "0.57", features = [
     "Foundation",
 ] }
 winreg = "0.52"
+# 3.3.0：系统托盘（菜单 / 图标）与全局锁柜热键 Ctrl+Alt+L（Windows 优先）
+tray-icon = { version = "0.25", default-features = false }
+global-hotkey = "0.11"
 
 # 配置临时文件的 O_NOFOLLOW 加固打开（Unix 侧）
 [target.'cfg(unix)'.dependencies]

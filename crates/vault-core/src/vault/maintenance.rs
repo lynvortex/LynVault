@@ -38,6 +38,100 @@ pub struct SearchHit {
     pub is_dir: bool,
 }
 
+/// 3.3.0：文本内容搜索 —— 单文件明文上限（超过跳过，不加载进内存）
+pub const CONTENT_SEARCH_MAX_FILE: u64 = 2 * 1024 * 1024;
+/// 3.3.0：内容搜索片段在命中前后各保留的字符数
+const CONTENT_SNIPPET_CONTEXT: usize = 60;
+/// 3.3.0：内容搜索的文本扩展名白名单（不区分大小写）
+const CONTENT_SEARCH_EXTS: &[&str] = &[
+    "txt",
+    "md",
+    "markdown",
+    "log",
+    "json",
+    "xml",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "csv",
+    "tsv",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "less",
+    "js",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "jsx",
+    "vue",
+    "svelte",
+    "py",
+    "rs",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hpp",
+    "java",
+    "kt",
+    "go",
+    "rb",
+    "php",
+    "swift",
+    "lua",
+    "pl",
+    "r",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "bat",
+    "cmd",
+    "ps1",
+    "sql",
+    "rst",
+    "tex",
+    "org",
+    "properties",
+    "env",
+    "srt",
+    "vtt",
+    "nfo",
+    "diff",
+    "patch",
+];
+
+/// 3.3.0：内容搜索命中条目（仅含首处命中所在行的片段，不返回全文）
+fn content_ext_allowed(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    !ext.is_empty()
+        && CONTENT_SEARCH_EXTS
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ContentSearchHit {
+    pub vpath: String,
+    pub name: String,
+    pub size: u64,
+    /// 命中所在行号（从 1 开始）
+    pub line: u32,
+    /// 命中前的片段（同一行，最多约 60 字符）
+    pub prefix: String,
+    /// 命中文本（原文形态，大小写可能与查询不同）
+    pub matched: String,
+    /// 命中后的片段（同一行，最多约 60 字符）
+    pub suffix: String,
+}
+
 impl Vault {
     // ═══════════════ 密码修改（2.8.0）═══════════════
 
@@ -719,6 +813,181 @@ impl Vault {
         }
         hits.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.vpath.cmp(&b.vpath)));
         hits.truncate(limit);
+        hits
+    }
+
+    // ═══════════════ 3.3.0：文本内容搜索（按需解密，不落盘、不建索引）═══════════════
+
+    /// 内容搜索候选清单（扩展名白名单 + 明文大小上限），按 vpath 排序。
+    /// 只读内存缓存，不触碰磁盘 —— 供调用方分批获取锁后逐文件调用
+    /// [`Vault::search_file_content`]，避免一次长扫描长时间独占保险柜。
+    pub fn content_search_candidates(&self) -> Vec<(String, String, u64)> {
+        let Some(index) = self.cached_index.as_ref() else {
+            return Vec::new();
+        };
+        let mut v: Vec<(String, String, u64)> = index
+            .files
+            .iter()
+            .filter(|(_, m)| {
+                if m.size == 0 || m.size > CONTENT_SEARCH_MAX_FILE {
+                    return false;
+                }
+                content_ext_allowed(&m.name)
+            })
+            .map(|(vp, m)| (vp.clone(), m.name.clone(), m.size))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+
+    /// 在单个候选文件内做大小写不敏感子串搜索，返回首处命中详情。
+    /// 明文仅存在于本次调用的 `Zeroizing` 缓冲中：不写盘、不缓存、不记日志。
+    /// 非文本（含 NUL / 非 UTF-8）或超过大小上限返回 `Ok(None)`。
+    pub fn search_file_content(
+        &mut self,
+        vpath: &str,
+        query: &str,
+    ) -> Result<Option<ContentSearchHit>, VaultError> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(None);
+        }
+        let (name, size, offset, length, aad_tag, layout) = {
+            let index = self.index_ref()?;
+            let Some(m) = index.files.get(vpath) else {
+                return Ok(None);
+            };
+            (
+                m.name.clone(),
+                m.size,
+                m.offset,
+                m.length,
+                m.aad_tag.clone(),
+                m.layout.clone(),
+            )
+        };
+        if size == 0 || size > CONTENT_SEARCH_MAX_FILE || !content_ext_allowed(&name) {
+            return Ok(None);
+        }
+        // 3.3.0：直接按索引元数据解密到 Zeroizing 缓冲，不经 load_index（避免
+        // 每个候选都深拷贝整份索引，搜索大库时退化成 O(n²) 分配）
+        let file = self.file.as_mut().ok_or(VaultError::NotOpen)?;
+        let enc_key = self.enc_key.as_ref().ok_or(VaultError::NotOpen)?;
+        let data = Zeroizing::new(read_decrypt_file_data_layout(
+            file,
+            enc_key,
+            offset,
+            length,
+            aad_tag.as_deref(),
+            vpath,
+            &layout,
+        )?);
+        // 二进制判定：含 NUL 或非 UTF-8 → 跳过（不尝试有损解码）
+        if data.contains(&0) {
+            return Ok(None);
+        }
+        let Ok(text) = std::str::from_utf8(&data) else {
+            return Ok(None);
+        };
+        let q_lower = q.to_lowercase();
+        if q_lower.is_empty() {
+            return Ok(None);
+        }
+        // 完整 Unicode 小写折叠 + 折叠字节位 → 原始字节位映射（处理 ß→ss 等扩展）
+        let mut folded = String::with_capacity(text.len());
+        let mut map: Vec<usize> = Vec::with_capacity(text.len() + 1);
+        for (oi, ch) in text.char_indices() {
+            for lc in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let s = lc.encode_utf8(&mut buf);
+                for _ in 0..s.len() {
+                    map.push(oi);
+                }
+                folded.push_str(s);
+            }
+        }
+        map.push(text.len());
+        let Some(fpos) = folded.find(&q_lower) else {
+            return Ok(None);
+        };
+        let orig_start = map[fpos];
+        let last_folded = fpos + q_lower.len().saturating_sub(1);
+        let last_orig = map[last_folded.min(map.len() - 1)];
+        let last_char_len = text[last_orig..]
+            .chars()
+            .next()
+            .map(|c| c.len_utf8())
+            .unwrap_or(0);
+        let orig_end = (last_orig + last_char_len).max(orig_start);
+        // 行号与当前行边界
+        let line = text[..orig_start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            .saturating_add(1) as u32;
+        let line_start = text[..orig_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = text[orig_end..]
+            .find('\n')
+            .map(|i| orig_end + i)
+            .unwrap_or(text.len());
+        let before = &text[line_start..orig_start];
+        let before = if before.chars().count() > CONTENT_SNIPPET_CONTEXT {
+            let cut = before
+                .char_indices()
+                .rev()
+                .nth(CONTENT_SNIPPET_CONTEXT)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            &before[cut..]
+        } else {
+            before
+        };
+        let after = &text[orig_end..line_end];
+        let after = if after.chars().count() > CONTENT_SNIPPET_CONTEXT {
+            let cut = after
+                .char_indices()
+                .nth(CONTENT_SNIPPET_CONTEXT)
+                .map(|(i, _)| i)
+                .unwrap_or(after.len());
+            &after[..cut]
+        } else {
+            after
+        };
+        Ok(Some(ContentSearchHit {
+            vpath: vpath.to_string(),
+            name,
+            size,
+            line,
+            prefix: before.trim_end_matches('\r').to_string(),
+            matched: text[orig_start..orig_end].to_string(),
+            suffix: after.trim_end_matches('\r').to_string(),
+        }))
+    }
+
+    /// 3.3.0：记录一次内容搜索的统计信息（只记扫描数 / 命中数，
+    /// 查询词与命中片段绝不写入审计）。
+    pub fn log_content_search(&mut self, scanned: usize, hits: usize) {
+        self.log_event(&format!(
+            "内容搜索：扫描 {} 个文本文件，命中 {} 个",
+            scanned, hits
+        ));
+    }
+
+    /// 全库内容搜索的便捷入口（按候选排序逐个搜索，达到上限即停）。
+    /// 主界面/备用界面在桌面层按批取锁并支持取消，直接调用本方法用于测试与小库。
+    pub fn search_contents(&mut self, query: &str, limit: usize) -> Vec<ContentSearchHit> {
+        let cands = self.content_search_candidates();
+        let mut hits = Vec::new();
+        for (vp, _, _) in cands {
+            if hits.len() >= limit {
+                break;
+            }
+            match self.search_file_content(&vp, query) {
+                Ok(Some(hit)) => hits.push(hit),
+                Ok(None) => {}
+                Err(e) => log::warn!("内容搜索跳过不可读文件条目: {}", e),
+            }
+        }
         hits
     }
 
